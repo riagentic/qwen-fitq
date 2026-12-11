@@ -1,0 +1,19 @@
+# aio.toml: the app's one config file, with the settings to look at first.
+# Every setting and its default: https://github.com/riagentic/aio-rs/blob/v0.6.6/docs/reference/aio-toml.md
+[app]
+id = "qwen-fitq"           # its data's home: never change it once it ran
+name = "qwen-fitq"
+mode = "standalone"         # standalone | client-server | client | server | cli
+version = "0.1"         # major.minor: ax numbers builds from git (0.1.<commit count>)
+lang = "en"             # the page's language, <html lang>
+dir = "ltr"             # ltr | rtl | auto: the page's direction, never guessed from lang
+# maintainer = "Name <email>" # the Debian package's: ax build --deb asks for it
+
+[history]
+keep = "90d"            # how long the event log keeps every step
+
+[capabilities]
+network = ["huggingface.co", "*.huggingface.co", "*.hf.co"] # the model plan's home and its CDN
+
+[ui]
+theme = "full"          # aio::theme!(): plain elements styled too; "tokens": the kit's alone (a port's own CSS)

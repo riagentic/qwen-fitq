@@ -1,0 +1,4 @@
+# The Rust ax builds with: one compiler for every app, so ax's shared build
+# folder is reused. `ax setup` names the targets Android and the web add.
+[toolchain]
+channel = "1.98.0"

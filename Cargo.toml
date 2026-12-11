@@ -1,0 +1,57 @@
+[workspace]
+resolver = "3"
+members = [".", "app"]
+
+[workspace.package]
+edition = "2024"
+publish = false
+
+[package]
+name = "qwen-fitq"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+# aio-rs from git: a clone builds anywhere, Cargo.lock pins the commit.
+# `ax pin` says which; `ax pin <version>` moves it.
+[dependencies]
+aio = { package = "aio-rs", git = "https://github.com/riagentic/aio-rs", tag = "v0.6.6", features = ["kit", "outbound"] }
+
+# `aio::testing` for the tests alone: the app's own builds leave it out.
+[dev-dependencies]
+aio = { package = "aio-rs", git = "https://github.com/riagentic/aio-rs", tag = "v0.6.6", features = ["testing"] }
+
+# The browser build (`ax dev --web`, `ax build --web`): aio in the page.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+aio = { package = "aio-rs", git = "https://github.com/riagentic/aio-rs", tag = "v0.6.6", features = ["web"] }
+wasm-bindgen = "0.2"
+
+[profile.release]
+lto = true
+opt-level = "z"
+strip = true
+codegen-units = 1
+
+# Small debug builds: line numbers for this app, no debug info for its libraries.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# A CPU-heavy crate of your own (a parser, a simulator, a codec) runs 10-30x
+# slower unoptimized: optimize it even in debug builds. `dev` covers every
+# debug build ax makes (desktop-dev inherits it); release's "z" is for size.
+# [profile.dev.package.my-crate]
+# opt-level = 3
+# [profile.release.package.my-crate]
+# opt-level = 3
+
+# Every debug build ax makes: one copy of the libraries (ax dev, test, lint).
+# Its Rust runs as the release build's (no debug assertions, no overflow
+# checks): what you try under ax dev is what people get.
+[profile.desktop-dev]
+inherits = "dev"
+strip = false
+debug-assertions = false
+overflow-checks = false

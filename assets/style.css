@@ -1,0 +1,327 @@
+/* The app's styles: while ax dev runs, a saved edit shows at once, no compile.
+   Colours come from the theme (aio::theme!()); this is shape only. */
+
+main.container {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  max-width: 52rem;
+  margin: 0 auto;
+  padding: 0 1.25rem;
+  box-sizing: border-box;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* ---- header ---- */
+
+header.top {
+  padding: 0.85rem 0 0.55rem;
+  border-bottom: 1px solid rgba(128, 128, 128, 0.22);
+}
+
+div.title-row {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+
+header.top h1 {
+  font-size: 1.15rem;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  margin: 0;
+}
+
+span.badge {
+  font-size: 0.62rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 0.14rem 0.5rem;
+  border-radius: 999px;
+  background: rgba(128, 128, 128, 0.16);
+  opacity: 0.85;
+}
+
+span.model-note {
+  font-size: 0.72rem;
+  opacity: 0.55;
+}
+
+div.top-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+div.gpu-pick {
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+div.gpu-pick select {
+  max-width: 16rem;
+  font-size: 0.75rem;
+}
+
+span.engine-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.75rem;
+  opacity: 0.9;
+}
+
+span.engine-state::before {
+  content: "";
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background: #8e8e93;
+}
+
+span.engine-state.starting::before { background: #ffd60a; }
+span.engine-state.ready::before { background: #30d158; }
+span.engine-state.failed::before { background: #ff453a; }
+
+pre.engine-log {
+  margin: 0.45rem 0 0;
+  padding: 0.4rem 0.6rem;
+  font-size: 0.7rem;
+  line-height: 1.35;
+  max-height: 7rem;
+  overflow-y: auto;
+  border: 1px solid rgba(128, 128, 128, 0.22);
+  border-radius: 8px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  opacity: 0.85;
+}
+
+/* ---- speed bar: the big number and the chart ---- */
+
+section.speedbar {
+  display: flex;
+  align-items: center;
+  gap: 1.1rem;
+  padding: 0.6rem 0.95rem;
+  margin: 0.55rem 0 0;
+  border: 1px solid rgba(128, 128, 128, 0.18);
+  border-radius: 14px;
+  background: rgba(128, 128, 128, 0.055);
+}
+
+div.speed-now {
+  display: flex;
+  align-items: baseline;
+  gap: 0.3rem;
+  min-width: 7.5rem;
+}
+
+span.speed-num {
+  font-size: 2.5rem;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+span.speed-unit {
+  font-size: 0.78rem;
+  font-weight: 600;
+  opacity: 0.55;
+}
+
+div.speed-side {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  min-width: 0;
+}
+
+div.chart {
+  display: flex;
+  align-items: flex-end;
+  gap: 3px;
+  height: 2.1rem;
+}
+
+div.chart div.bar {
+  flex: 1;
+  max-width: 0.55rem;
+  min-width: 3px;
+  border-radius: 2px 2px 0 0;
+  background: var(--aio-accent, #0a84ff);
+}
+
+div.speed-meta {
+  font-size: 0.72rem;
+  opacity: 0.62;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ---- the plan's card: download, verify, paused ---- */
+
+section.prepare {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.65rem 0.95rem;
+  margin-top: 0.55rem;
+  border: 1px solid rgba(128, 128, 128, 0.18);
+  border-radius: 14px;
+  background: rgba(128, 128, 128, 0.055);
+}
+
+div.prepare-head {
+  display: flex;
+  align-items: baseline;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+  font-size: 0.82rem;
+}
+
+span.prepare-line {
+  font-size: 0.72rem;
+  opacity: 0.65;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- conversation ---- */
+
+section.chat {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 0.6rem 0;
+}
+
+div.messages {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  min-height: 0;
+  padding-right: 0.2rem;
+}
+
+div.msg {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  max-width: 80%;
+}
+
+div.msg .who {
+  font-size: 0.65rem;
+  font-weight: 600;
+  opacity: 0.45;
+  padding: 0 0.3rem;
+}
+
+div.msg .text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  padding: 0.5rem 0.8rem;
+  border-radius: 16px;
+  line-height: 1.4;
+}
+
+div.msg.user {
+  align-self: flex-end;
+  align-items: flex-end;
+}
+
+div.msg.user .text {
+  background: rgba(128, 128, 128, 0.18);
+  border-bottom-right-radius: 5px;
+}
+
+div.msg.assistant {
+  align-self: flex-start;
+}
+
+div.msg.assistant .text {
+  border: 1px solid rgba(128, 128, 128, 0.16);
+  border-bottom-left-radius: 5px;
+}
+
+div.scroll-end {
+  height: 1px;
+}
+
+div.streaming {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.4rem 0;
+}
+
+/* ---- composer ---- */
+
+footer.composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.5rem;
+  padding: 0.6rem 0 0.85rem;
+  border-top: 1px solid rgba(128, 128, 128, 0.22);
+}
+
+footer.composer textarea {
+  flex: 1;
+  resize: vertical;
+}
+
+/* ---- the endpoint any OpenAI client uses ---- */
+
+footer.api {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+  padding: 0.3rem 0 0.6rem;
+  font-size: 0.72rem;
+}
+
+span.api-label {
+  font-weight: 600;
+  opacity: 0.6;
+}
+
+footer.api code {
+  font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace;
+  font-size: 0.72rem;
+  padding: 0.12rem 0.4rem;
+  border-radius: 6px;
+  background: rgba(128, 128, 128, 0.12);
+  user-select: all;
+}
+
+/* ---- quiet scrollbars ---- */
+
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: rgba(128, 128, 128, 0.3);
+  border-radius: 4px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: rgba(128, 128, 128, 0.5);
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}

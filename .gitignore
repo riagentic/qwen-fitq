@@ -1,0 +1,13 @@
+/target
+/.cargo/local.toml
+/.data
+/dist
+# ax shot's pictures, named qwen-fitq-<time>.png where it runs
+/qwen-fitq-*.png
+
+# Secrets and release keys: never committed
+.env
+*.key
+*.p12
+*.jks
+*.keystore

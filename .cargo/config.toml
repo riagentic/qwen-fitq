@@ -1,0 +1,11 @@
+# Cargo's settings for this app's builds.
+# This machine's own, never committed: ax writes local.toml so plain cargo
+# builds in ax's shared build folder (one copy, no ./target). `cargo clean`
+# there empties that folder for every app: `ax prune` cleans it.
+include = [{ path = "local.toml", optional = true }]
+
+[env]
+# SQLite as aio uses it: no FTS3/FTS5, R-tree, dbstat, STAT4, soundex,
+# extension loading, shared cache or deprecated calls (330 KB). An app that
+# queries with one of them drops its flag here.
+LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_ENABLE_STAT4 -USQLITE_SOUNDEX -USQLITE_ENABLE_LOAD_EXTENSION -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_DEPRECATED -DSQLITE_OMIT_SHARED_CACHE -DSQLITE_DEFAULT_MEMSTATUS=0"
