@@ -10,7 +10,7 @@
 //! download's progress, the GPUs and the last replies' speed. Everything
 //! that touches the world — downloading, starting the engine, streaming a
 //! reply, asking nvidia-smi — is an effect around it.
-use aio::kit::{Alert, Button, EmptyState, Field, Input, Opt, Progress, Select, Size, Spinner, Textarea, Tone, use_interval, Variant};
+use aio::kit::{Alert, Button, Input, Markdown, Opt, Progress, Select, Size, Spinner, Tone, use_interval, Variant};
 use aio::prelude::*;
 use aio::ui::prelude::*;
 use std::io::{BufRead, Read};
@@ -74,20 +74,22 @@ static STREAM_GEN: AtomicU64 = AtomicU64::new(0);
 /// number is no longer the newest — two downloads never write one file.
 static PREP_GEN: AtomicU64 = AtomicU64::new(0);
 
-/// How many of the conversation's messages go to the server: the last
-/// turns, never the whole file — 32K context is a window, not a disk.
+/// How many of the conversation's messages go to the server at most: the
+/// last turns, never the whole file — 32K context is a window, not a disk.
 const HISTORY: usize = 40;
 
 /// How many replies' speeds the chart keeps.
 const SPEED_HISTORY: usize = 24;
 
-/// The tail of a conversation that fits the window.
+/// The tail of a conversation that fits the window. The window's start
+/// moves half a window at a time, never one turn at a time: between two
+/// moves every request begins with the same messages, so the engine's
+/// prefix cache answers from where the last reply ended instead of reading
+/// the whole talk again. The start is always even: a user turn.
 fn recent(history: &[Message]) -> &[Message] {
-    if history.len() > HISTORY {
-        &history[history.len() - HISTORY..]
-    } else {
-        history
-    }
+    let step = HISTORY / 2;
+    let start = (history.len().saturating_sub(1) / step).saturating_sub(1) * step;
+    &history[start..]
 }
 
 /// The model plan: every file the engine needs, in download order — the
@@ -180,6 +182,9 @@ pub struct Chat {
     pub gpus: Vec<Gpu>,
     #[default("0")]
     pub gpu: String,
+    /// The person chose the GPU: until then the app takes the card with
+    /// the most free memory, each time it asks the machine.
+    pub gpu_picked: bool,
     /// How deeply the model reasons before answering: the Qwen4
     /// template's off, low, high or xhigh. A setting, not part of the
     /// talk: it survives a new chat, and state saved before the picker
@@ -228,12 +233,17 @@ impl EngineCfg {
                 .display()
                 .to_string()
         });
+        // The packs' home: the recipe's /opt/models/fitq where it exists,
+        // else a folder the user owns — a fresh machine downloads with no
+        // root and no setup.
+        let shared = std::path::Path::new("/opt/models/fitq");
+        let home = if shared.is_dir() { shared.to_path_buf() } else { aio::paths::xdg_data_home().join("fitq") };
+        let pack = |name: &str| home.join(name).display().to_string();
         Self {
             bin,
-            model: std::env::var("QWEN_FITQ_MODEL_DIR")
-                .unwrap_or_else(|_| "/opt/models/fitq/Qwen4-35B-A3B-FITQ-4.00bpw".into()),
+            model: std::env::var("QWEN_FITQ_MODEL_DIR").unwrap_or_else(|_| pack("Qwen4-35B-A3B-FITQ-4.00bpw")),
             drafter: std::env::var("QWEN_FITQ_DRAFTER_DIR")
-                .unwrap_or_else(|_| "/opt/models/fitq/Qwen4-35B-A3B-DFlash2-FITQ-6.00bpw".into()),
+                .unwrap_or_else(|_| pack("Qwen4-35B-A3B-DFlash2-FITQ-6.00bpw")),
             host: std::env::var("QWEN_FITQ_HOST").unwrap_or_else(|_| "127.0.0.1".into()),
             port: std::env::var("QWEN_FITQ_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8000),
             model_id: std::env::var("QWEN_FITQ_MODEL_ID")
@@ -254,10 +264,13 @@ enum SseEvent {
     Done,
 }
 
+/// How often a streaming reply reaches the window.
+const FLUSH: Duration = Duration::from_millis(40);
+
 /// Parses one SSE line; the answer's tokens go into `batch` and the
-/// reasoning's into `thinking`, so the window gets a call every ~24
-/// characters per channel, not every token, and the server's own
-/// completion count into `tokens`. Pure: the tests feed it real chunks.
+/// reasoning's into `thinking` (the stream hands them to the window every
+/// FLUSH, not every token), and the server's own completion count into
+/// `tokens`. Pure: the tests feed it real chunks.
 fn sse_line(line: &str, thinking: &mut String, batch: &mut String, tokens: &mut u64) -> Option<SseEvent> {
     let rest = line.strip_prefix("data:")?.trim();
     if rest.is_empty() {
@@ -338,40 +351,39 @@ fn stream_chat(body: &aio::serde_json::Value, url: &str, h: &aio::Handle<Chat>, 
     let mut batch = String::new();
     let mut tokens = 0u64;
     let mut line = String::new();
-    let mut first_think = true;
-    let mut first = true;
-    loop {
-        if STREAM_GEN.load(Ordering::Relaxed) != epoch {
-            break; // stopped mid-reply: drop the reader, free the server
+    let live = || STREAM_GEN.load(Ordering::Relaxed) == epoch;
+    let flush = |think: &mut String, batch: &mut String| {
+        if !think.is_empty() {
+            _ = h.delta_thinking(std::mem::take(think));
         }
+        if !batch.is_empty() {
+            _ = h.delta(std::mem::take(batch));
+        }
+    };
+    // The first text goes at once (the first-token time stays honest),
+    // then at most one call per FLUSH: a slow reply shows token by token,
+    // a fast one costs the window ~25 updates a second, not hundreds.
+    let mut sent = None::<Instant>;
+    while live() {
         line.clear();
-        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
-        if n == 0 {
+        if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
             break;
         }
-        if let Some(SseEvent::Error(msg)) = sse_line(&line, &mut think, &mut batch, &mut tokens) {
-            return Err(msg);
+        if !live() {
+            break; // stopped while this line was read: it belongs to no reply
         }
-        // The first batch of each channel goes at once: the reply starts
-        // moving, and the window's first-token time stays honest.
-        if (first_think && !think.is_empty()) || (!first_think && think.len() >= 24) {
-            first_think = false;
-            let take = std::mem::take(&mut think);
-            _ = h.delta_thinking(take);
+        match sse_line(&line, &mut think, &mut batch, &mut tokens) {
+            Some(SseEvent::Error(msg)) => return Err(msg),
+            Some(SseEvent::Done) => break,
+            None => {}
         }
-        if (first && !batch.is_empty()) || (!first && batch.len() >= 24) {
-            first = false;
-            let take = std::mem::take(&mut batch);
-            _ = h.delta(take);
+        if sent.is_none_or(|t| t.elapsed() >= FLUSH) && !(think.is_empty() && batch.is_empty()) {
+            flush(&mut think, &mut batch);
+            sent = Some(Instant::now());
         }
     }
-    if !think.is_empty() {
-        let take = std::mem::take(&mut think);
-        _ = h.delta_thinking(take);
-    }
-    if !batch.is_empty() {
-        let take = std::mem::take(&mut batch);
-        _ = h.delta(take);
+    if live() {
+        flush(&mut think, &mut batch);
     }
     Ok(tokens)
 }
@@ -385,6 +397,12 @@ fn health_ok(body: &str) -> bool {
         }
         Err(_) => body.contains("\"ok\""),
     }
+}
+
+/// The machine's RAM in GiB, from /proc/meminfo's "MemTotal:  32614532 kB".
+fn mem_total_gib(meminfo: &str) -> Option<u64> {
+    let kb: u64 = meminfo.lines().find_map(|l| l.strip_prefix("MemTotal:"))?.split_whitespace().next()?.parse().ok()?;
+    Some(kb / (1024 * 1024))
 }
 
 /// nvidia-smi's CSV into GPUs: "0, NVIDIA RTX PRO 4000 Blackwell, 24576, 1024".
@@ -568,6 +586,14 @@ fn chart_bars(speeds: &[u64]) -> Vec<(u64, String)> {
         .collect()
 }
 
+/// A reply's tokens per second: the generation's own rate. The wait for
+/// the first token is the prompt's cost and has its own number in the
+/// window; a reply too short to time apart counts its whole wall time.
+fn speed(tokens: u64, ms: u64, ttft_ms: u64) -> u64 {
+    let generating = ms.saturating_sub(ttft_ms);
+    tokens.saturating_mul(1000) / if generating >= 100 { generating } else { ms.max(1) }
+}
+
 /// The speed history keeps its tail: the chart is a window, not a disk.
 fn push_speed(speeds: &mut Vec<u64>, v: u64) {
     if v == 0 {
@@ -612,7 +638,7 @@ fn fetch_one(
     let status = res.status();
     if status != 200 && status != 206 {
         let text = res.body_mut().read_to_string().unwrap_or_default();
-        return Err(format!("HTTP {status}: {}", text.trim()));
+        return Err(format!("{}: HTTP {status}: {}", a.name, text.trim()));
     }
     let appending = status == 206; // else the Range was ignored: write from zero
     let mut file = std::fs::OpenOptions::new()
@@ -640,7 +666,9 @@ fn fetch_one(
         written += n as u64;
         let now = Instant::now();
         if now.duration_since(last_t).as_millis() >= 400 {
-            rate = (written - last_w) as f64 / now.duration_since(last_t).as_secs_f64().max(0.001);
+            // Smoothed: one slow tick does not swing the time left.
+            let tick = (written - last_w) as f64 / now.duration_since(last_t).as_secs_f64().max(0.001);
+            rate = if rate == 0.0 { tick } else { 0.7 * rate + 0.3 * tick };
             last_t = now;
             last_w = written;
             _ = h.dl_tick(a.name.to_string(), base_done + written, rate);
@@ -656,7 +684,7 @@ fn fetch_one(
 }
 
 /// The whole plan, in order: skip what is already in place at its pinned
-/// size, fetch what is missing (three attempts, resuming), and report the
+/// size, fetch what is missing (resuming; three stalls in a row end it), and report the
 /// freshly downloaded files for hashing. Cancelling leaves the partial
 /// file: the next run picks up where this one stopped. Blocking.
 fn run_plan(
@@ -695,28 +723,28 @@ fn run_plan(
             fetching = true;
             _ = h.prepare_fetching();
         }
-        let mut err = String::new();
-        let mut got_it = false;
-        for attempt in 0..3 {
+        let mut stalls = 0;
+        loop {
             if PREP_GEN.load(Ordering::Relaxed) != epoch {
                 return Ok(PlanDone::Cancelled);
             }
+            let before = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             match fetch_one(&agent, a, &path, done_bytes, epoch, h) {
-                Ok(true) => {
-                    got_it = true;
-                    break;
-                }
+                Ok(true) => break,
                 Ok(false) => return Ok(PlanDone::Cancelled),
                 Err(e) => {
-                    err = e;
-                    if attempt < 2 {
-                        std::thread::sleep(Duration::from_secs(2));
+                    // An attempt that moved the file forward is a resume,
+                    // not a stall: 40 GB survives any number of blips.
+                    if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > before {
+                        stalls = 0;
                     }
+                    stalls += 1;
+                    if stalls >= 3 {
+                        return Err(e);
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
                 }
             }
-        }
-        if !got_it {
-            return Err(format!("{}: {err}", a.name));
         }
         done_bytes += a.bytes;
         if !a.sha.is_empty() {
@@ -812,14 +840,23 @@ impl Chat {
         self.busy = false;
         self.last_tokens = tokens;
         self.last_ms = cx.now().saturating_sub(self.sent_at).max(1) as u64;
-        let tps = tokens.saturating_mul(1000) / self.last_ms;
-        push_speed(&mut self.speeds, tps);
+        push_speed(&mut self.speeds, speed(tokens, self.last_ms, self.last_ttft_ms));
     }
 
     /// The stream broke: what the window shows, the partial reply stays.
+    /// A reply that never began leaves no empty turn behind: the question
+    /// returns to the composer, ready to send again.
     pub fn chat_failed(&mut self, msg: String) {
+        let unanswered = self.busy
+            && self.messages.last().is_some_and(|m| m.role == "assistant" && m.text.is_empty() && m.thinking.is_empty());
         self.busy = false;
         self.error = Some(msg);
+        if unanswered {
+            self.messages.pop();
+            if let Some(asked) = self.messages.pop() {
+                self.draft = if self.draft.is_empty() { asked.text } else { format!("{}\n{}", asked.text, self.draft) };
+            }
+        }
     }
 
     /// Cuts the reply: the effect's drop closes the stream with it, and
@@ -873,10 +910,14 @@ impl Chat {
         PREP_GEN.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// The boot's ask, one beat after the window settles.
+    /// The boot's ask, one beat after the window settles: the GPUs first,
+    /// then the prepare — the engine starts on a pick the machine still has.
     pub fn boot_prepare(&mut self, cx: &Cx) {
-        _ = self.refresh_gpus(cx);
-        let _ = self.start_prepare(cx);
+        cx.run(Effect::new("gpus", move |h: Handle<Chat>| async move {
+            let list = aio::rt().spawn_blocking(query_gpus).await.unwrap_or_default();
+            _ = h.gpus_found(list);
+            _ = h.start_prepare();
+        }));
     }
 
     /// The GPUs, fresh from nvidia-smi: the picker's options.
@@ -888,15 +929,21 @@ impl Chat {
         Ok(())
     }
 
-    /// What nvidia-smi said: the picker's options, and the pick kept when
-    /// it still exists.
+    /// What nvidia-smi said: the picker's options. The person's pick is
+    /// kept while it exists; with no pick yet, the freest card is taken —
+    /// the model fits where the desktop is not.
     pub fn gpus_found(&mut self, list: Vec<Gpu>) {
         if list.is_empty() {
             return;
         }
         self.gpus = list;
-        if !self.gpus.iter().any(|g| g.index.to_string() == self.gpu) {
-            self.gpu = self.gpus.first().map(|g| g.index.to_string()).unwrap_or_else(|| self.gpu.clone());
+        let running = self.preparing || self.engine == STARTING || self.engine == READY;
+        let gone = !self.gpus.iter().any(|g| g.index.to_string() == self.gpu);
+        if gone || (!self.gpu_picked && !running) {
+            // max_by_key keeps the last of equals: reversed, the lowest index wins a tie.
+            if let Some(g) = self.gpus.iter().rev().max_by_key(|g| g.total_mib.saturating_sub(g.used_mib)) {
+                self.gpu = g.index.to_string();
+            }
         }
     }
 
@@ -911,6 +958,7 @@ impl Chat {
             "no such GPU"
         );
         self.gpu = index;
+        self.gpu_picked = true;
         Ok(())
     }
 
@@ -951,7 +999,7 @@ impl Chat {
             let cfg = EngineCfg::resolve();
             if !std::path::Path::new(&cfg.bin).is_file() {
                 _ = h.prepare_failed(format!(
-                    "engine binary not found at {} — build the pinned engine first (the recipe's README)",
+                    "engine not found at {} — build it once (clone github.com/aktor-lab/Qwen4-TensorFold-FITQ, run ./scripts/install.sh), then point QWEN_FITQ_ENGINE_BIN at its tensorfold-native",
                     cfg.bin
                 ));
                 return;
@@ -1024,6 +1072,7 @@ impl Chat {
                     "fp8",
                     "--thinking-reserve",
                     "16384",
+                    "--no-update-check",
                     "--host",
                     cfg.host.as_str(),
                     "--port",
@@ -1031,7 +1080,19 @@ impl Chat {
                 ])
                 .env("TF_DFLASH2_SUFFIX", "1")
                 .env("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
-                .env("CUDA_VISIBLE_DEVICES", gpu.as_str())
+                .env("CUDA_VISIBLE_DEVICES", gpu.as_str());
+            // The recipe launcher's rule: under 48 GiB of RAM the ~20.8 GB
+            // n-gram table stays in the page cache, not in anonymous
+            // memory — a 32 GB host loads instead of being OOM-killed. A
+            // value the user set themselves wins.
+            let meminfo = aio::rt().spawn_blocking(|| std::fs::read_to_string("/proc/meminfo")).await;
+            let low_ram = meminfo.ok().and_then(Result::ok).and_then(|m| mem_total_gib(&m)).is_some_and(|g| g < 48);
+            let cmd = if low_ram && std::env::var_os("TF_FLASHNEXT_PLE_HOLD").is_none() {
+                cmd.env("TF_FLASHNEXT_PLE_HOLD", "mapped")
+            } else {
+                cmd
+            };
+            let cmd = cmd
                 .on_line(move |l, _| {
                     if quiet.load(Ordering::Relaxed) {
                         _ = h_log.engine_line(l.to_string());
@@ -1110,6 +1171,9 @@ impl Chat {
 
     /// Stops the engine: the prepare effect's drop kills its whole tree.
     pub fn stop_engine(&mut self, cx: &Cx) {
+        if self.busy {
+            self.stop(cx); // a reply in flight ends with its engine, not as an error
+        }
         cx.abort("prepare");
         PREP_GEN.fetch_add(1, Ordering::Relaxed);
         if self.engine != STOPPED {
@@ -1217,34 +1281,42 @@ impl Chat {
 
 aio::client!(Chat, chat);
 
-/// The window: the engine's life and the GPUs on top, the speed of the
-/// last replies, the plan's card while it prepares, the conversation,
-/// the composer, and the endpoint any OpenAI client can use.
+/// The window, top to bottom as a Mac app lays it out: the toolbar (the
+/// app, the engine's life, its buttons), the settings bar (GPU, reasoning,
+/// answer budget), then one column — the speed, what the engine is doing,
+/// the conversation, the composer — and the status bar with the endpoint.
 #[component]
 pub fn App() -> View {
     use_live();
     let theme = aio::theme!();
     rsx! {
         style { {aio::use_css!(aio::ui::scheme(), &theme; "assets/style.css")} }
-        main { class: "container",
-            Header {}
-            SpeedBar {}
-            PrepareCard {}
-            Conversation {}
-            Composer {}
+        main { class: "app",
+            Toolbar {}
+            div { class: "settings",
+                GpuPicker {}
+                ReasoningPicker {}
+                MaxTokensPicker {}
+            }
+            div { class: "column",
+                SpeedBar {}
+                LoadBar {}
+                EngineLog {}
+                PrepareCard {}
+                Conversation {}
+                Composer {}
+            }
             ApiStrip {}
         }
     }
 }
 
 #[component]
-fn Header() -> View {
+fn Toolbar() -> View {
     let engine = part(|c| &c.engine);
-    let log = part(|c| &c.engine_log);
     let busy = part(|c| &c.busy);
     let dl = part(|c| &c.dl);
     let preparing = part(|c| &c.preparing);
-    let logtext = memo(move || log.with(|l| l.join("\n")));
     // Each condition is a memo read inside its `if` hole, so the button
     // appears when the state changes after mount — not just at mount.
     let starting = memo(move || engine.with(|e| e == STARTING));
@@ -1253,38 +1325,46 @@ fn Header() -> View {
     let show_start =
         memo(move || !starting.get() && !ready.get() && !fetching.get() && !preparing.with(|p| *p));
     rsx! {
-        header { class: "top",
-            div { class: "title-row",
+        header { class: "toolbar",
+            div { class: "title",
                 h1 { "Qwen FITQ" }
-                span { class: "badge", "experimental" }
                 span { class: "model-note", "Qwen4 35B-A3B · FITQ 4.00 bpw · DFlash2" }
-                div { class: "top-actions",
-                    GpuPicker {}
-                    ReasoningPicker {}
-                    MaxTokensPicker {}
-                    span { class: "engine-state {engine}", "data-t": "engine", "{engine}" }
-                    if fetching.get() {
-                        Button { "data-t": "dl-cancel", variant: Variant::Ghost, size: Size::Sm,
-                            onclick: move |_| _ = act!(cancel_download()), "Cancel" }
-                    }
-                    if starting.get() {
-                        Button { "data-t": "stop-engine", variant: Variant::Ghost, size: Size::Sm,
-                            onclick: move |_| _ = act!(stop_engine()), "Stop" }
-                    }
-                    if ready.get() {
-                        Button { "data-t": "stop-engine-ready", variant: Variant::Ghost, size: Size::Sm,
-                            onclick: move |_| _ = act!(stop_engine()), "Stop engine" }
-                    }
-                    if show_start.get() {
-                        Button { "data-t": "start-engine", variant: Variant::Primary, size: Size::Sm,
-                            disabled: busy.get(), onclick: move |_| _ = act!(start_prepare()), "Start" }
-                    }
+            }
+            div { class: "toolbar-actions",
+                span { class: "engine-state {engine}", "data-t": "engine", "{engine}" }
+                Button { "data-t": "clear", variant: Variant::Ghost, size: Size::Sm,
+                    disabled: busy.get(), onclick: move |_| _ = act!(clear()), "New Chat" }
+                if fetching.get() {
+                    Button { "data-t": "dl-cancel", variant: Variant::Ghost, size: Size::Sm,
+                        onclick: move |_| _ = act!(cancel_download()), "Cancel" }
+                }
+                if starting.get() {
+                    Button { "data-t": "stop-engine", variant: Variant::Ghost, size: Size::Sm,
+                        onclick: move |_| _ = act!(stop_engine()), "Stop" }
+                }
+                if ready.get() {
+                    Button { "data-t": "stop-engine-ready", variant: Variant::Ghost, size: Size::Sm,
+                        onclick: move |_| _ = act!(stop_engine()), "Stop Engine" }
+                }
+                if show_start.get() {
+                    Button { "data-t": "start-engine", variant: Variant::Primary, size: Size::Sm,
+                        disabled: busy.get(), onclick: move |_| _ = act!(start_prepare()), "Start" }
                 }
             }
-            LoadBar {}
-            if !logtext.get().is_empty() {
-                pre { class: "engine-log", "data-t": "engine-log", "{logtext}" }
-            }
+        }
+    }
+}
+
+/// The engine's own last lines, while it starts and after it failed: what
+/// it is doing, or why it stopped. A running engine needs no log.
+#[component]
+fn EngineLog() -> View {
+    let engine = part(|c| &c.engine);
+    let log = part(|c| &c.engine_log);
+    let text = memo(move || if engine.with(|e| e == READY) { String::new() } else { log.with(|l| l.join("\n")) });
+    rsx! {
+        if !text.get().is_empty() {
+            pre { class: "engine-log", "data-t": "engine-log", "{text}" }
         }
     }
 }
@@ -1317,10 +1397,10 @@ fn LoadBar() -> View {
     });
     rsx! {
         if starting.get() {
-            section { class: "load", "data-t": "load",
-                div { class: "load-head",
+            section { class: "card load", "data-t": "load",
+                div { class: "card-head",
                     strong { "data-t": "load-phase", "{phase.get()}" }
-                    span { class: "load-line", "data-t": "load-elapsed", "{elapsed.get()}" }
+                    span { class: "card-line", "data-t": "load-elapsed", "{elapsed.get()}" }
                 }
                 Progress { value: Some(pct.get() as f64), max: 100.0, show_value: true } }
         }
@@ -1344,11 +1424,12 @@ fn GpuPicker() -> View {
     });
     rsx! {
         if !empty.get() {
-            div { class: "gpu-pick",
-                Field { label: "GPU",
+            div { class: "pick gpu-pick",
+                label { class: "pick",
+                    span { "GPU" }
                     Select { "data-t": "gpu", "aria-label": "GPU", value: gpu.get(), disabled: locked.get(),
                         onchange: move |v| _ = act!(pick_gpu(v)), options: options.get() } }
-                Button { "data-t": "gpus-refresh", "aria-label": "Refresh GPUs",
+                Button { "data-t": "gpus-refresh", "aria-label": "Refresh GPUs", title: "Refresh GPUs",
                     variant: Variant::Ghost, size: Size::Sm,
                     onclick: move |_| _ = act!(refresh_gpus()), "↻" }
             }
@@ -1356,24 +1437,28 @@ fn GpuPicker() -> View {
     }
 }
 
-/// The picker's four choices: the template's efforts, in order.
-fn reasoning_options() -> Vec<Opt> {
-    [("off", "Off"), ("low", "Low"), ("high", "High"), ("xhigh", "XHigh")]
-        .iter()
-        .map(|(value, label)| Opt { label: (*label).into(), ..Opt::from(value.to_string()) })
-        .collect()
-}
+/// The template's four efforts, in order: the value and what the window calls it.
+const LEVELS: [(&str, &str); 4] = [("off", "Off"), ("low", "Low"), ("high", "High"), ("xhigh", "XHigh")];
 
-/// The reasoning picker: how deeply the model thinks before answering.
-/// Off is the recipe's default; a level trades answer time for depth.
+/// The reasoning picker: how deeply the model thinks before answering, as
+/// a segmented control — one Tab stop, the arrows walk and pick. Off is
+/// the recipe's default; a level trades answer time for depth.
 #[component]
 fn ReasoningPicker() -> View {
     let reasoning = part(|c| &c.reasoning);
     rsx! {
-        div { class: "reason-pick",
-            Field { label: "Reasoning",
-                Select { "data-t": "reasoning", "aria-label": "Reasoning", value: reasoning.get(),
-                    onchange: move |v| _ = act!(pick_reasoning(v)), options: reasoning_options() } } }
+        div { class: "pick",
+            span { id: "reasoning-label", "Reasoning" }
+            div { class: "seg", role: "radiogroup", "aria-labelledby": "reasoning-label", "data-t": "reasoning",
+                "data-aio-roving": "horizontal click",
+                for (value, label) in LEVELS {
+                    button { key: "{value}", class: "aio-plain", r#type: "button", role: "radio",
+                        "data-t": "reasoning-{value}",
+                        "aria-checked": if reasoning.with(|r| r == value) { "true" } else { "false" },
+                        onclick: move |_| _ = act!(pick_reasoning(value.to_string())), "{label}" }
+                }
+            }
+        }
     }
 }
 
@@ -1385,12 +1470,12 @@ fn MaxTokensPicker() -> View {
     let max_tokens = part(|c| &c.max_tokens);
     let text = memo(move || max_tokens.get().to_string());
     rsx! {
-        div { class: "tokens-pick",
-            Field { label: "Max tokens",
-                Input { "data-t": "max-tokens", "aria-label": "Max tokens", r#type: "number",
-                    "min": "256", "max": "32768",
-                    value: Some(text.get()),
-                    onchange: move |v| _ = act!(set_max_tokens(v)) } } }
+        label { class: "pick tokens-pick",
+            span { "Max tokens" }
+            Input { "data-t": "max-tokens", "aria-label": "Max tokens", r#type: "number",
+                "min": "256", "max": "32768", "step": "256",
+                value: Some(text.get()),
+                onchange: move |v| _ = act!(set_max_tokens(v)) } }
     }
 }
 
@@ -1402,33 +1487,30 @@ fn SpeedBar() -> View {
     let ms = part(|c| &c.last_ms);
     let ttft = part(|c| &c.last_ttft_ms);
     let last = memo(move || speeds.with(|s| s.last().copied().unwrap_or(0)));
-    let big = memo(move || {
-        let v = last.get();
-        if v > 0 { v.to_string() } else { "—".into() }
-    });
     let best = memo(move || speeds.with(|s| s.iter().copied().max().unwrap_or(0)));
     let avg = memo(move || speeds.with(|s| if s.is_empty() { 0 } else { s.iter().sum::<u64>() / s.len() as u64 }));
     let bars = memo(move || speeds.with(|s| chart_bars(s)));
     let count = memo(move || speeds.with(|s| s.len()));
+    // No reply yet, no speed: the card arrives with the first number.
     rsx! {
-        section { class: "speedbar", "data-t": "speedbar",
-            div { class: "speed-now",
-                span { class: "speed-num", "data-t": "speed-num", "{big.get()}" }
-                span { class: "speed-unit", "tok/s" }
-            }
-            div { class: "speed-side",
-                div { class: "chart", "data-t": "chart",
-                    for (i, (v, style)) in bars.get().into_iter().enumerate() {
-                        div { key: "{i}", class: "bar", style: "{style}", title: "{v} tok/s" }
-                    } }
-                div { class: "speed-meta", "data-t": "speed-meta",
-                    if count.get() == 0 {
-                        "the speed of each reply shows here"
-                    } else if busy.get() {
-                        "generating… · best {best.get()} · avg {avg.get()}"
-                    } else {
-                        "best {best.get()} · avg {avg.get()} · last {tokens.get()} tokens in {ms.get()} ms · first token {ttft.get()} ms"
-                    } }
+        if count.get() > 0 {
+            section { class: "card speedbar", "data-t": "speedbar",
+                div { class: "speed-now",
+                    span { class: "speed-num", "data-t": "speed-num", "{last.get()}" }
+                    span { class: "speed-unit", "tok/s" }
+                }
+                div { class: "speed-side",
+                    div { class: "chart", "data-t": "chart",
+                        for (i, (v, style)) in bars.get().into_iter().enumerate() {
+                            div { key: "{i}", class: "bar", style: "{style}", title: "{v} tok/s" }
+                        } }
+                    div { class: "speed-meta", "data-t": "speed-meta",
+                        if busy.get() {
+                            "Generating… · best {best.get()} · avg {avg.get()}"
+                        } else {
+                            "best {best.get()} · avg {avg.get()} · last {tokens.get()} tokens in {secs_text(ms.get())} · first token {secs_text(ttft.get())}"
+                        } }
+                }
             }
         }
     }
@@ -1451,33 +1533,36 @@ fn PrepareCard() -> View {
     let checking = memo(move || preparing.with(|p| *p) && dl.with(|d| d == DL_IDLE));
     rsx! {
         if checking.get() {
-            section { class: "prepare", "data-t": "prepare-checking",
-                Spinner { label: "checking the model files…" } }
+            section { class: "card prepare", "data-t": "prepare-checking",
+                Spinner { label: "Checking the model files…" } }
         }
         if fetching.get() {
-            section { class: "prepare", "data-t": "prepare",
-                div { class: "prepare-head",
+            section { class: "card prepare", "data-t": "prepare",
+                div { class: "card-head",
                     strong { "Downloading {item.get()}" }
-                    span { class: "prepare-line", "data-t": "prepare-line", "{line.get()}" }
+                    span { class: "card-line", "data-t": "prepare-line", "{line.get()}" }
                 }
-                Progress { value: Some(pct.get()), max: 100.0, show_value: false }
-                Button { "data-t": "dl-cancel-card", variant: Variant::Ghost, size: Size::Sm,
-                    onclick: move |_| _ = act!(cancel_download()), "Cancel" } }
+                Progress { value: Some(pct.get()), max: 100.0, show_value: false } }
         }
         if verifying.get() {
-            section { class: "prepare", "data-t": "prepare-verify",
-                div { class: "prepare-head",
+            section { class: "card prepare", "data-t": "prepare-verify",
+                div { class: "card-head",
                     strong { "Verifying {item.get()}" }
-                    span { class: "prepare-line", "SHA-256 — under a minute" } }
+                    span { class: "card-line", "SHA-256 check" } }
                 Progress { value: None, max: 100.0, show_value: false } }
         }
         if paused.get() {
-            section { class: "prepare", "data-t": "prepare-paused",
+            section { class: "card prepare paused", "data-t": "prepare-paused",
                 span { "Paused at {} — {}", human_bytes(got.get()), pct_text(pct.get()) }
                 Button { "data-t": "dl-resume", variant: Variant::Primary, size: Size::Sm,
                     onclick: move |_| _ = act!(start_prepare()), "Resume" } }
         }
     }
+}
+
+/// A reply's time the way a person reads it: "420 ms", "12.4 s".
+fn secs_text(ms: u64) -> String {
+    if ms < 1000 { format!("{ms} ms") } else { format!("{:.1} s", ms as f64 / 1000.0) }
 }
 
 fn pct_text(pct: f64) -> String {
@@ -1489,27 +1574,34 @@ fn Conversation() -> View {
     let messages = part(|c| &c.messages);
     let busy = part(|c| &c.busy);
     let error = part(|c| &c.error);
-    let end = memo(move || messages.with(|m| match m.last() {
-        Some(x) => format!("{}-{}-{}", m.len(), x.thinking.len(), x.text.len()),
-        None => format!("{}-0-0", m.len()),
-    }));
+    let engine = part(|c| &c.engine);
+    let count = memo(move || messages.with(|m| m.len()));
+    // The reply has not said a word yet: the dots hold its place.
+    let waiting = memo(move || busy.get() && messages.with(|m| m.last().is_some_and(|x| x.text.is_empty() && x.thinking.is_empty())));
     rsx! {
         section { class: "chat", "data-t": "chat",
-            if messages.with(|m| m.is_empty()) {
-                EmptyState { title: "No conversation yet",
-                    description: "The model prepares itself when you start the app — chat unlocks when the engine is ready." }
-            }
-            div { class: "messages",
-                for (i, m) in messages.get().into_iter().enumerate() {
-                    Bubble { key: "{i}", m: m }
+            if count.get() == 0 {
+                div { class: "empty",
+                    h2 { "Qwen FITQ" }
+                    p { if engine.with(|e| e == READY) { "Ask anything. Your model, your GPU, nothing leaves this machine." }
+                        else { "The model prepares itself when the app starts. Chat unlocks when the engine is ready." } }
                 }
-                div { class: "scroll-end", key: "{end}", "data-aio-reveal": "" }
             }
-            if busy.get() {
-                div { class: "streaming",
-                    Spinner { label: "generating…" }
-                    Button { "data-t": "stop", variant: Variant::Danger, size: Size::Sm,
-                        onclick: move |_| _ = act!(stop()), "Stop" }
+            // `messages` lays its one child out bottom-up (column-reverse):
+            // the view stays on the newest line while a reply grows, and
+            // stays where the reader scrolled when they went back up. A new
+            // turn (the count) brings the end back into view.
+            div { class: "messages",
+                div { class: "turns",
+                    for (i, m) in messages.get().into_iter().enumerate() {
+                        Bubble { key: "{i}", m: m }
+                    }
+                    if waiting.get() {
+                        div { class: "typing", "aria-label": "Generating", span {} span {} span {} }
+                    }
+                    for n in [count.get()] {
+                        div { key: "{n}", class: "scroll-end", "data-aio-reveal": "" }
+                    }
                 }
             }
             if let Some(err) = error.get() {
@@ -1519,43 +1611,78 @@ fn Conversation() -> View {
     }
 }
 
-/// One turn: who said it, what it thought (when reasoning is on), and
-/// what.
+/// One turn: the question as typed in its bubble; the answer as markdown
+/// on the page itself, what it thought (when reasoning is on) above it.
 #[component]
 fn Bubble(m: Message) -> View {
-    let cls = if m.role == "user" { "msg user" } else { "msg assistant" };
+    let user = m.role == "user";
     rsx! {
-        div { class: "{cls}",
-            span { class: "who", "{m.role}" }
+        div { class: if user { "msg user" } else { "msg assistant" },
             if !m.thinking.is_empty() {
                 div { class: "thinking", "data-t": "thinking",
-                    span { class: "think-tag", "thinking" }
+                    span { class: "think-tag", "Thinking" }
                     div { class: "think-body", "{m.thinking}" } }
             }
-            div { class: "text", "{m.text}" }
+            if user {
+                div { class: "text", "{m.text}" }
+            } else if !m.text.is_empty() {
+                Markdown { class: "text", source: m.text.clone() }
+            }
         }
     }
 }
 
+/// The composer: one rounded field, its round button inside — the arrow
+/// sends, and while a reply streams the same place stops it. Enter sends
+/// and Shift+Enter adds a line: the page keeps Enter from the field
+/// (`data-aio-prevent`: a handler's prevent_default comes too late in a
+/// window), so the view types the line break itself, at the caret, as the
+/// browser would.
 #[component]
 fn Composer() -> View {
     let draft = part(|c| &c.draft);
     let busy = part(|c| &c.busy);
     let engine = part(|c| &c.engine);
+    let field = signal(|| None::<std::rc::Rc<MountedData>>);
+    let ready = memo(move || engine.with(|e| e == READY));
+    let can_send = memo(move || ready.get() && !busy.get() && draft.with(|d| !d.trim().is_empty()));
     rsx! {
         footer { class: "composer",
-            Textarea { "data-t": "draft", "aria-label": "Message", value: draft.get(), rows: 3,
-                placeholder: "Write a message…",
-                oninput: move |v| _ = act!(type_draft(v)) }
-            Button { "data-t": "send", variant: Variant::Primary,
-                disabled: busy.get() || draft.with(|d| d.trim().is_empty()) || engine.with(|e| e != READY),
-                onclick: move |_| _ = act!(send()), "Send" }
-            Button { "data-t": "clear", variant: Variant::Ghost,
-                disabled: busy.get(), onclick: move |_| _ = act!(clear()), "New chat" }
+            div { class: "composer-box",
+                textarea { class: "aio-plain", "data-t": "draft", "aria-label": "Message", rows: 1,
+                    value: draft.get(),
+                    placeholder: if ready.get() { "Message Qwen FITQ" } else { "Chat unlocks when the engine is ready" },
+                    "data-aio-prevent": "Enter",
+                    oninput: move |e| _ = act!(type_draft(e.value())),
+                    onmounted: move |e| *field.write() = Some(e.data()),
+                    onkeydown: move |e: KeyboardEvent| async move {
+                        if e.key() != Key::Enter {
+                            return;
+                        }
+                        if e.modifiers().shift() {
+                            if let Some(f) = field.get() {
+                                _ = f.insert_text("\n").await;
+                            }
+                        } else if can_send.get() {
+                            _ = act!(send());
+                        }
+                    } }
+                if busy.get() {
+                    button { class: "aio-plain round stop", r#type: "button", "data-t": "stop",
+                        "aria-label": "Stop", title: "Stop",
+                        onclick: move |_| _ = act!(stop()), span {} }
+                } else {
+                    button { class: "aio-plain round send", r#type: "button", "data-t": "send",
+                        "aria-label": "Send", title: "Send (Enter)", disabled: !can_send.get(),
+                        onclick: move |_| _ = act!(send()), "↑" }
+                }
+            }
+            p { class: "hint", "Enter to send · Shift+Enter for a new line" }
         }
     }
 }
 
+/// The status bar: the endpoint any OpenAI client uses, once it answers.
 #[component]
 fn ApiStrip() -> View {
     let engine = part(|c| &c.engine);
@@ -1638,6 +1765,24 @@ mod tests {
             assert_eq!(v["chat_template_kwargs"]["reasoning_effort"], level);
             assert_eq!(v["max_tokens"], 16384);
         }
+    }
+
+    /// The speed is the generation's rate: the wait for the first token
+    /// is not part of it, unless the reply is too short to time apart.
+    #[test]
+    fn the_speed_leaves_the_first_token_wait_out() {
+        assert_eq!(speed(300, 2000, 1000), 300, "300 tokens in the 1 s after the first");
+        assert_eq!(speed(300, 2000, 0), 150);
+        assert_eq!(speed(2, 1050, 1000), 1, "too short to time apart: the whole wall");
+        assert_eq!(speed(0, 0, 0), 0);
+    }
+
+    /// The low-RAM rule reads the machine's RAM from /proc/meminfo.
+    #[test]
+    fn the_ram_reads_from_meminfo() {
+        assert_eq!(mem_total_gib("MemTotal:       32614532 kB\nMemFree: 1 kB\n"), Some(31));
+        assert_eq!(mem_total_gib("MemTotal:       195842332 kB\n"), Some(186));
+        assert_eq!(mem_total_gib("nothing here"), None);
     }
 
     /// The health probe reads both shapes the server answers with.
@@ -1874,6 +2019,35 @@ mod tests {
         assert!(!h2.state().preparing, "a failure is not a prepare");
     }
 
+    /// A reply that never began leaves no empty turn: the question returns
+    /// to the composer. One that began stays as it is. And stopping the
+    /// engine ends a reply in flight without an error.
+    #[test]
+    fn a_broken_reply_gives_the_question_back() {
+        let mut t = TestCells::new();
+        let h = t.seeded::<Chat>(json!({}));
+        h.engine_ready().unwrap();
+        h.type_draft("why?".into()).unwrap();
+        h.send().unwrap();
+        h.chat_failed("connection refused".into()).unwrap();
+        assert!(h.state().messages.is_empty(), "no empty turn stays");
+        assert_eq!(h.state().draft, "why?", "the question is ready to send again");
+        assert!(!h.state().busy);
+
+        h.send().unwrap();
+        h.delta("Because".into()).unwrap();
+        h.chat_failed("broken pipe".into()).unwrap();
+        assert_eq!(h.state().messages.len(), 2, "a reply that began stays");
+        assert_eq!(h.state().messages[1].text, "Because");
+
+        h.type_draft("more".into()).unwrap();
+        h.send().unwrap();
+        h.stop_engine().unwrap();
+        assert!(!h.state().busy, "the reply ends with its engine");
+        assert_eq!(h.state().engine, STOPPED);
+        assert_eq!(h.state().error, None, "and adds no error of its own");
+    }
+
     /// The plan's cell logic: ticks only while fetching, pause keeps the
     /// partial file's story, failure and presence reset the card.
     #[test]
@@ -2017,7 +2191,14 @@ mod tests {
             Gpu { index: 1, name: "B".into(), total_mib: 24576, used_mib: 0 },
         ];
         h.gpus_found(gpus.clone()).unwrap();
-        assert_eq!(h.state().gpu, "0");
+        assert_eq!(h.state().gpu, "0", "equally free: the first card");
+        let mut desktop = gpus.clone();
+        desktop[0].used_mib = 3000;
+        h.gpus_found(desktop).unwrap();
+        assert_eq!(h.state().gpu, "1", "no pick yet: the freest card is taken");
+        h.pick_gpu("0".into()).unwrap();
+        h.gpus_found(gpus.clone()).unwrap();
+        assert_eq!(h.state().gpu, "0", "the person's pick is kept");
         h.pick_gpu("1".into()).unwrap();
         assert_eq!(h.state().gpu, "1");
         assert!(h.pick_gpu("7".into()).is_err(), "no such GPU");
@@ -2053,11 +2234,13 @@ mod tests {
     /// The history window keeps the tail: a long talk never overflows it.
     #[test]
     fn the_history_window_keeps_the_tail() {
-        let msgs: Vec<Message> = (0..50).map(|i| Message::user(format!("m{i}"))).collect();
-        let tail = recent(&msgs);
-        assert_eq!(tail.len(), HISTORY);
-        assert_eq!(tail.first().unwrap().text, "m10");
+        let msgs: Vec<Message> = (0..60).map(|i| Message::user(format!("m{i}"))).collect();
+        let tail = recent(&msgs[..50]);
+        assert_eq!(tail.first().unwrap().text, "m20", "the window starts on a step");
         assert_eq!(tail.last().unwrap().text, "m49");
+        assert_eq!(recent(&msgs[..40]).len(), HISTORY, "a full window is the most");
+        assert_eq!(recent(&msgs[..41]).first().unwrap().text, "m20", "one past it, the start steps");
+        assert_eq!(recent(&msgs[..59]).first().unwrap().text, "m20", "and holds: the prefix cache stays warm");
         let few = vec![Message::user("only".into())];
         assert_eq!(recent(&few).len(), 1);
     }
@@ -2090,15 +2273,15 @@ mod tests {
             })
             .app(App);
         assert_eq!(ui.text("engine"), READY);
-        assert_eq!(ui.text("stop"), "Stop", "the reply can be cut");
+        assert!(ui.present("stop"), "the reply can be cut");
         ui.type_text("draft", "again");
-        assert!(ui.disabled("send"), "busy: one request at a time");
+        assert!(!ui.present("send"), "busy: one request at a time — the stop holds the send's place");
         assert!(ui.disabled("clear"), "busy: the talk stays");
         assert_eq!(ui.text("speed-num"), "300", "the last reply's speed, big");
         assert_eq!(ui.count(".chart .bar"), 2, "one bar per reply");
         assert!(ui.text("speed-meta").contains("best 300"), "the history reads");
         assert_eq!(ui.value("gpu"), "1", "the picked GPU shows");
-        assert_eq!(ui.value("reasoning"), "off", "the recipe's default shows");
+        assert_eq!(ui.text("css=.seg [aria-checked=true]"), "Off", "the recipe's default shows");
         assert_eq!(ui.count(".msg .thinking"), 1, "what it thought shows beside the answer");
         assert!(ui.text("api-url").contains("/v1"), "the endpoint any client uses");
         assert!(ui.text("api-model").contains("Qwen4-35B-A3B-FITQ-4.00bpw"));
@@ -2130,7 +2313,7 @@ mod tests {
         assert!(head.contains("model.fitq"), "{head}");
         assert!(head.contains("20.00 GB of 40.43 GB"), "{head}");
         assert!(head.contains("8.0 MB/s"), "{head}");
-        assert!(ui.present("dl-cancel-card"), "it can be cut");
+        assert!(ui.present("dl-cancel"), "it can be cut");
         assert!(ui.disabled("send"), "no chat until the engine is up");
         assert!(!ui.present("api"), "the endpoint shows once it runs");
     }

@@ -1,25 +1,49 @@
-# qwen-fitq
+# Qwen FITQ
 
-An [aio-rs](https://github.com/riagentic/aio-rs) app (app): a desktop window on a saved cell.
+One window, one model: **Qwen4 35B-A3B** (FITQ 4.00 bpw) served by TensorFold with the DFlash2
+drafter, on an NVIDIA Blackwell GPU. Start the app and chat; nothing else to set up.
+
+What it does on its own:
+
+- downloads the model and the drafter on first start (40 GB, resumable, SHA-256 checked),
+- picks the GPU with the most free memory (you can pick another),
+- starts the engine with the recipe's fastest lossless settings and shows the load as it happens,
+- shows every reply's speed in tok/s, and serves an OpenAI-compatible API at `http://127.0.0.1:8000/v1`.
+
+## Needs
+
+- An NVIDIA Blackwell GPU with 24 GB or more, and `nvidia-smi`.
+- The engine, built once: clone [Qwen4-TensorFold-FITQ](https://github.com/aktor-lab/Qwen4-TensorFold-FITQ),
+  run `./scripts/install.sh`, then point `QWEN_FITQ_ENGINE_BIN` at its `tensorfold-native`.
+- `ax` ([aio-rs](https://github.com/riagentic/aio-rs)'s install script), then `ax setup` once per machine.
+
+## Run
 
 ```sh
-ax dev qwen-fitq                 # the window; a saved edit hot-patches in
-ax test qwen-fitq                # its tests
-ax build qwen-fitq               # its installable app (ax build qwen-fitq --list: every kind)
-ax dev qwen-fitq --web           # the same window in a browser
-ax build qwen-fitq --android     # signed APKs for a phone
-ax release qwen-fitq             # a signed release for its users' updates
+ax build qwen-fitq     # the installable app, in dist/
+ax dev qwen-fitq       # or straight from source; a saved edit hot-patches in
+ax test qwen-fitq      # its tests
 ```
 
-A fresh clone builds as it is: Cargo.toml takes aio-rs from git (aio-rs v0.6.6), Cargo.lock
-pins its commit. `ax pin` says which; `ax pin <version>` (or `main`, `latest`,
-an aio-rs checkout's folder) moves the app to another.
-Needs: `ax` (aio-rs's install script, or `cargo install --locked --git https://github.com/riagentic/aio-rs aio-rs-cli`),
-then `ax setup` once per machine.
+## Settings
 
-Its version is `[app] version` (major.minor) in aio.toml; each build is
-`major.minor.<commit count>` (`-dirty.<hash>` from uncommitted changes).
-More targets in one `ax build`: `[build] targets` in aio.toml.
+In the window: the GPU, the reasoning level (Off, Low, High, XHigh) and the answer's token budget.
+Enter sends, Shift+Enter adds a line.
 
-The app is `src/lib.rs`; `app/` is its launcher; aio.toml its one config.
-The guide: https://github.com/riagentic/aio-rs/blob/v0.6.6/docs/README.md
+By environment variable, all optional:
+
+| Variable | Default | Is |
+|---|---|---|
+| `QWEN_FITQ_ENGINE_BIN` | the recipe checkout under `~/` | the `tensorfold-native` binary |
+| `QWEN_FITQ_MODEL_DIR` | `/opt/models/fitq/<pack>` if `/opt/models/fitq` exists, else `~/.local/share/fitq/<pack>` | the model pack's folder |
+| `QWEN_FITQ_DRAFTER_DIR` | beside the model pack | the drafter pack's folder |
+| `QWEN_FITQ_PORT` | `8000` | the API's port |
+| `QWEN_FITQ_HOST` | `127.0.0.1` | the address the engine binds |
+| `QWEN_FITQ_MODEL_ID` | `Qwen4-35B-A3B-FITQ-4.00bpw` | the model name the API answers to |
+
+## Code
+
+The app is `src/lib.rs` (its cell, its effects, its window), styled by `assets/style.css`;
+`app/` is its launcher; `aio.toml` its one config. Its version is `[app] version` in `aio.toml`
+plus the commit count. It is built on aio-rs v0.6.6 (`ax pin` says which and moves it); the
+guide: https://github.com/riagentic/aio-rs/blob/v0.6.6/docs/README.md
