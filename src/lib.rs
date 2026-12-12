@@ -399,10 +399,80 @@ fn health_ok(body: &str) -> bool {
     }
 }
 
-/// The machine's RAM in GiB, from /proc/meminfo's "MemTotal:  32614532 kB".
-fn mem_total_gib(meminfo: &str) -> Option<u64> {
-    let kb: u64 = meminfo.lines().find_map(|l| l.strip_prefix("MemTotal:"))?.split_whitespace().next()?.parse().ok()?;
+/// One of /proc/meminfo's sizes in GiB: "MemTotal:  32614532 kB" under
+/// the key "MemTotal:".
+fn meminfo_gib(meminfo: &str, key: &str) -> Option<u64> {
+    let kb: u64 = meminfo.lines().find_map(|l| l.strip_prefix(key))?.split_whitespace().next()?.parse().ok()?;
     Some(kb / (1024 * 1024))
+}
+
+/// RAM that must stay free beyond the model file for the read-ahead to
+/// run: the engine's own ~20.8 GB copy of the n-gram table, and room to
+/// breathe. Under it, the read-ahead would only push the machine to swap.
+const WARM_SPARE_GIB: u64 = 28;
+
+/// Reads the model file end to end on several threads, into the page
+/// cache: the engine maps the file and would otherwise fault it in page
+/// by page, at a tenth of what the disk gives — measured on NVMe, 40 GB
+/// in 9 s here against 2 to 3 minutes there. Reports its progress to the
+/// load bar, and lets go the moment the prepare is cancelled. Blocking.
+fn warm_file(path: &std::path::Path, epoch: u64, h: &aio::Handle<Chat>) {
+    use std::io::Seek;
+    let Ok(size) = std::fs::metadata(path).map(|m| m.len()) else { return };
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16) as u64;
+    let part = size.div_ceil(threads).max(1);
+    let done = AtomicU64::new(0);
+    let live = || PREP_GEN.load(Ordering::Relaxed) == epoch;
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|i| {
+                let (done, live) = (&done, &live);
+                scope.spawn(move || {
+                    let Ok(mut file) = std::fs::File::open(path) else { return };
+                    let (mut at, end) = (i * part, size.min((i + 1) * part));
+                    if file.seek(std::io::SeekFrom::Start(at)).is_err() {
+                        return;
+                    }
+                    let mut buf = vec![0u8; 8 << 20];
+                    while at < end && live() {
+                        let want = buf.len().min((end - at) as usize);
+                        match file.read(&mut buf[..want]) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                at += n as u64;
+                                done.fetch_add(n as u64, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        while workers.iter().any(|w| !w.is_finished()) {
+            let got = done.load(Ordering::Relaxed);
+            _ = h.load_tick(
+                format!("Reading the model from disk · {} of {}", human_bytes(got), human_bytes(size)),
+                (got * 100 / size.max(1)) as u8,
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    });
+}
+
+/// Why the engine left without serving, in the window's words, when its
+/// log says the card has no room: which card, how much it has free, and
+/// what the other cards hold — the answer is on the screen, not in a log.
+fn no_room_text(gpus: &[Gpu], picked: &str) -> String {
+    let gib = |mib: u64| mib as f64 / 1024.0;
+    let free = |g: &Gpu| gib(g.total_mib.saturating_sub(g.used_mib));
+    let mut s = match gpus.iter().find(|g| g.index.to_string() == picked) {
+        Some(g) => format!("GPU {} has {:.1} GB free of {:.1} GB: not enough for the model, which needs about 22 GB.", g.index, free(g), gib(g.total_mib)),
+        None => "The GPU has too little free memory for the model, which needs about 22 GB.".to_string(),
+    };
+    for g in gpus.iter().filter(|g| g.index.to_string() != picked) {
+        s.push_str(&format!(" GPU {} has {:.1} GB free.", g.index, free(g)));
+    }
+    s.push_str(" Close what is using a card, then press Start.");
+    s
 }
 
 /// nvidia-smi's CSV into GPUs: "0, NVIDIA RTX PRO 4000 Blackwell, 24576, 1024".
@@ -910,8 +980,9 @@ impl Chat {
         PREP_GEN.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// The boot's ask, one beat after the window settles: the GPUs first,
-    /// then the prepare — the engine starts on a pick the machine still has.
+    /// The boot's ask, one beat after the window settles, and the Start
+    /// button's: the GPUs first, then the prepare — the engine starts on
+    /// the card that is freest now, not the one that was at boot.
     pub fn boot_prepare(&mut self, cx: &Cx) {
         cx.run(Effect::new("gpus", move |h: Handle<Chat>| async move {
             let list = aio::rt().spawn_blocking(query_gpus).await.unwrap_or_default();
@@ -1052,6 +1123,25 @@ impl Chat {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis() as i64);
             _ = h.engine_starting(now);
+            // The model file into the page cache first, when the machine
+            // has the RAM to hold it beside the engine: the load that
+            // follows reads memory, not disk.
+            let weights = std::path::Path::new(&cfg.model).join("model.fitq");
+            let sized = weights.clone();
+            let (meminfo, file_gib) = aio::rt()
+                .spawn_blocking(move || {
+                    (
+                        std::fs::read_to_string("/proc/meminfo").unwrap_or_default(),
+                        std::fs::metadata(&sized).map_or(0, |m| m.len() >> 30),
+                    )
+                })
+                .await
+                .unwrap_or_default();
+            if meminfo_gib(&meminfo, "MemAvailable:").is_some_and(|free| free >= file_gib + WARM_SPARE_GIB) {
+                let h_warm = h.clone();
+                _ = aio::rt().spawn_blocking(move || warm_file(&weights, epoch, &h_warm)).await;
+                _ = h.load_tick("Starting the engine".to_string(), 0);
+            }
             // The reply's answer quota (each request's max_tokens) is kept
             // aside: reasoning gets its own, larger room on top of it,
             // clamped by the window — a deep think can never starve the
@@ -1085,8 +1175,7 @@ impl Chat {
             // n-gram table stays in the page cache, not in anonymous
             // memory — a 32 GB host loads instead of being OOM-killed. A
             // value the user set themselves wins.
-            let meminfo = aio::rt().spawn_blocking(|| std::fs::read_to_string("/proc/meminfo")).await;
-            let low_ram = meminfo.ok().and_then(Result::ok).and_then(|m| mem_total_gib(&m)).is_some_and(|g| g < 48);
+            let low_ram = meminfo_gib(&meminfo, "MemTotal:").is_some_and(|g| g < 48);
             let cmd = if low_ram && std::env::var_os("TF_FLASHNEXT_PLE_HOLD").is_none() {
                 cmd.env("TF_FLASHNEXT_PLE_HOLD", "mapped")
             } else {
@@ -1261,6 +1350,14 @@ impl Chat {
         self.load_started = started_at;
     }
 
+    /// The read-ahead's progress: the bar's phase and percent, set as they are.
+    pub fn load_tick(&mut self, phase: String, pct: u8) {
+        if self.engine == STARTING {
+            self.load_phase = phase;
+            self.load_pct = pct.min(100);
+        }
+    }
+
     pub fn engine_ready(&mut self) {
         self.engine = READY.into();
         self.load_pct = 100;
@@ -1272,10 +1369,13 @@ impl Chat {
         self.error = Some(msg);
     }
 
+    /// The engine left. When its log says the card had no room, the window
+    /// says which card and what each has free, not just an exit status.
     pub fn engine_exited(&mut self, msg: String) {
         self.engine = STOPPED.into();
         self.preparing = false;
-        self.error = Some(msg);
+        let no_room = self.engine_log.iter().any(|l| l.contains("fits no stream"));
+        self.error = Some(if no_room { no_room_text(&self.gpus, &self.gpu) } else { msg });
     }
 }
 
@@ -1348,7 +1448,7 @@ fn Toolbar() -> View {
                 }
                 if show_start.get() {
                     Button { "data-t": "start-engine", variant: Variant::Primary, size: Size::Sm,
-                        disabled: busy.get(), onclick: move |_| _ = act!(start_prepare()), "Start" }
+                        disabled: busy.get(), onclick: move |_| _ = act!(boot_prepare()), "Start" }
                 }
             }
         }
@@ -1555,7 +1655,7 @@ fn PrepareCard() -> View {
             section { class: "card prepare paused", "data-t": "prepare-paused",
                 span { "Paused at {} — {}", human_bytes(got.get()), pct_text(pct.get()) }
                 Button { "data-t": "dl-resume", variant: Variant::Primary, size: Size::Sm,
-                    onclick: move |_| _ = act!(start_prepare()), "Resume" } }
+                    onclick: move |_| _ = act!(boot_prepare()), "Resume" } }
         }
     }
 }
@@ -1780,9 +1880,10 @@ mod tests {
     /// The low-RAM rule reads the machine's RAM from /proc/meminfo.
     #[test]
     fn the_ram_reads_from_meminfo() {
-        assert_eq!(mem_total_gib("MemTotal:       32614532 kB\nMemFree: 1 kB\n"), Some(31));
-        assert_eq!(mem_total_gib("MemTotal:       195842332 kB\n"), Some(186));
-        assert_eq!(mem_total_gib("nothing here"), None);
+        let info = "MemTotal:       32614532 kB\nMemFree: 1 kB\nMemAvailable:   164626432 kB\n";
+        assert_eq!(meminfo_gib(info, "MemTotal:"), Some(31));
+        assert_eq!(meminfo_gib(info, "MemAvailable:"), Some(157));
+        assert_eq!(meminfo_gib("nothing here", "MemTotal:"), None);
     }
 
     /// The health probe reads both shapes the server answers with.
@@ -2046,6 +2147,35 @@ mod tests {
         assert!(!h.state().busy, "the reply ends with its engine");
         assert_eq!(h.state().engine, STOPPED);
         assert_eq!(h.state().error, None, "and adds no error of its own");
+    }
+
+    /// An engine that left because the card had no room says so in the
+    /// window's words: which card, what each has free. Any other exit
+    /// keeps its own message. And the read-ahead moves the bar only while
+    /// the engine starts.
+    #[test]
+    fn a_full_card_is_named_not_an_exit_status() {
+        let mut t = TestCells::new();
+        let h = t.seeded::<Chat>(json!({ "gpu": "0", "gpus": [
+            { "index": 0, "name": "A", "total_mib": 24467, "used_mib": 3476 },
+            { "index": 1, "name": "B", "total_mib": 24467, "used_mib": 16531 }
+        ] }));
+        h.load_tick("Reading".into(), 40).unwrap();
+        assert_eq!(h.state().load_pct, 0, "no engine starting: the tick is ignored");
+        h.engine_starting(1).unwrap();
+        h.load_tick("Reading the model from disk · 20.00 GB of 40.00 GB".into(), 50).unwrap();
+        assert_eq!(h.state().load_pct, 50);
+        h.load_tick("Starting the engine".into(), 0).unwrap();
+        assert_eq!(h.state().load_pct, 0, "the engine's own load begins from zero");
+        h.engine_line("tensorfold: the CUDA memory budget fits no stream: one at a 32768-token window takes 0.64 GiB".into()).unwrap();
+        h.engine_exited("engine exited: exit status: 1".into()).unwrap();
+        let said = h.state().error.clone().unwrap();
+        assert!(said.starts_with("GPU 0 has 20.5 GB free of 23.9 GB"), "{said}");
+        assert!(said.contains("GPU 1 has 7.8 GB free"), "{said}");
+
+        h.engine_starting(2).unwrap();
+        h.engine_exited("engine exited: exit status: 2".into()).unwrap();
+        assert_eq!(h.state().error.as_deref(), Some("engine exited: exit status: 2"));
     }
 
     /// The plan's cell logic: ticks only while fetching, pause keeps the

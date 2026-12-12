@@ -7,12 +7,13 @@ What it does on its own:
 
 - downloads the model and the drafter on first start (40 GB, resumable, SHA-256 checked),
 - picks the GPU with the most free memory (you can pick another),
-- starts the engine with the recipe's fastest lossless settings and shows the load as it happens,
+- reads the model into memory at the disk's full speed, then starts the engine with the recipe's
+  fastest lossless settings (about 20 s from a cold NVMe disk) and shows the load as it happens,
 - shows every reply's speed in tok/s, and serves an OpenAI-compatible API at `http://127.0.0.1:8000/v1`.
 
 ## Needs
 
-- An NVIDIA Blackwell GPU with 24 GB or more, and `nvidia-smi`.
+- An NVIDIA Blackwell GPU with 24 GB or more, about 22 GB of it free, and `nvidia-smi`.
 - The engine, built once: clone [Qwen4-TensorFold-FITQ](https://github.com/aktor-lab/Qwen4-TensorFold-FITQ),
   run `./scripts/install.sh`, then point `QWEN_FITQ_ENGINE_BIN` at its `tensorfold-native`.
 - `ax` ([aio-rs](https://github.com/riagentic/aio-rs)'s install script), then `ax setup` once per machine.
