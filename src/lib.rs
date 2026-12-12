@@ -10,7 +10,7 @@
 //! download's progress, the GPUs and the last replies' speed. Everything
 //! that touches the world — downloading, starting the engine, streaming a
 //! reply, asking nvidia-smi — is an effect around it.
-use aio::kit::{Alert, Button, EmptyState, Field, Opt, Progress, Select, Size, Spinner, Textarea, Tone, Variant};
+use aio::kit::{Alert, Button, EmptyState, Field, Input, Opt, Progress, Select, Size, Spinner, Textarea, Tone, use_interval, Variant};
 use aio::prelude::*;
 use aio::ui::prelude::*;
 use std::io::{BufRead, Read};
@@ -24,14 +24,18 @@ use std::time::{Duration, Instant};
 pub struct Message {
     pub role: String,
     pub text: String,
+    /// What the model thought before answering, when reasoning is on.
+    /// `#[serde(default)]`: a talk saved before the picker loads as is.
+    #[serde(default)]
+    pub thinking: String,
 }
 
 impl Message {
     fn user(text: String) -> Self {
-        Self { role: "user".into(), text }
+        Self { role: "user".into(), text, ..Default::default() }
     }
     fn assistant(text: String) -> Self {
-        Self { role: "assistant".into(), text }
+        Self { role: "assistant".into(), text, ..Default::default() }
     }
 }
 
@@ -176,6 +180,31 @@ pub struct Chat {
     pub gpus: Vec<Gpu>,
     #[default("0")]
     pub gpu: String,
+    /// How deeply the model reasons before answering: the Qwen4
+    /// template's off, low, high or xhigh. A setting, not part of the
+    /// talk: it survives a new chat, and state saved before the picker
+    /// lands on the default.
+    #[default("off")]
+    pub reasoning: String,
+    /// The reply's answer budget in tokens. max_tokens limits the answer
+    /// alone — the engine's thinking reserve gives reasoning its own,
+    /// larger room on top — so a deep think can never starve the reply.
+    /// The window's input sets it; a reply in flight keeps the number it
+    /// was sent with. Four times the engine's 4096 default: complex
+    /// reasoning answers are long.
+    #[default(16384)]
+    pub max_tokens: u32,
+    /// What the engine's load is doing, in the engine log's own words —
+    /// "Loading layers 12/48" — and how far it has come, 0..=100. The
+    /// bar reads these while the engine starts; a finished load leaves
+    /// them at rest, and the next start begins them again.
+    #[default("Starting the engine")]
+    pub load_phase: String,
+    #[default(0)]
+    pub load_pct: u8,
+    /// Wall-clock ms when the load began: the bar's clock counts from it.
+    #[default(0)]
+    pub load_started: i64,
 }
 
 /// Where the engine and the model live: every piece overridable with an
@@ -225,10 +254,11 @@ enum SseEvent {
     Done,
 }
 
-/// Parses one SSE line; tokens go into `batch` so the window gets a call
-/// every ~24 characters, not every token, and the server's own completion
-/// count into `tokens`. Pure: the tests feed it real chunks.
-fn sse_line(line: &str, batch: &mut String, tokens: &mut u64) -> Option<SseEvent> {
+/// Parses one SSE line; the answer's tokens go into `batch` and the
+/// reasoning's into `thinking`, so the window gets a call every ~24
+/// characters per channel, not every token, and the server's own
+/// completion count into `tokens`. Pure: the tests feed it real chunks.
+fn sse_line(line: &str, thinking: &mut String, batch: &mut String, tokens: &mut u64) -> Option<SseEvent> {
     let rest = line.strip_prefix("data:")?.trim();
     if rest.is_empty() {
         return None;
@@ -240,19 +270,32 @@ fn sse_line(line: &str, batch: &mut String, tokens: &mut u64) -> Option<SseEvent
     if let Some(err) = v.get("error").and_then(|e| e.get("message")).and_then(|m| m.as_str()) {
         return Some(SseEvent::Error(err.to_string()));
     }
-    if let Some(content) = v["choices"][0]["delta"]["content"].as_str()
-        && !content.is_empty() {
-            batch.push_str(content);
-        }
+    let delta = &v["choices"][0]["delta"];
+    if let Some(rc) = delta["reasoning_content"].as_str() && !rc.is_empty() {
+        thinking.push_str(rc);
+    }
+    if let Some(content) = delta["content"].as_str() && !content.is_empty() {
+        batch.push_str(content);
+    }
     if let Some(ct) = v.get("usage").and_then(|u| u.get("completion_tokens")).and_then(|t| t.as_u64()) {
         *tokens = ct;
     }
     None
 }
 
-/// The request the recipe serves: greedy, thinking off, usage in the
-/// stream, one request at a time.
-fn chat_request(cfg: &EngineCfg, history: &[Message]) -> aio::serde_json::Value {
+/// The request the recipe serves: greedy, the picked reasoning level, the
+/// answer budget, usage in the stream, one request at a time. Off is the
+/// template's `enable_thinking: false`; a level rides `enable_thinking: true`
+/// with its effort — the two shapes the template accepts, never both at once
+/// (off with an effort, or thinking on with off, it raises on). max_tokens
+/// limits the answer: the engine serves with a thinking reserve, so the
+/// reasoning gets its own, larger room and the two never compete.
+fn chat_request(cfg: &EngineCfg, history: &[Message], reasoning: &str, max_tokens: u32) -> aio::serde_json::Value {
+    let kwargs = if reasoning == "off" {
+        aio::serde_json::json!({ "enable_thinking": false })
+    } else {
+        aio::serde_json::json!({ "enable_thinking": true, "reasoning_effort": reasoning })
+    };
     aio::serde_json::json!({
         "model": cfg.model_id,
         "messages": history
@@ -261,13 +304,15 @@ fn chat_request(cfg: &EngineCfg, history: &[Message]) -> aio::serde_json::Value 
             .collect::<Vec<_>>(),
         "stream": true,
         "temperature": 0,
-        "chat_template_kwargs": { "enable_thinking": false },
+        "max_tokens": max_tokens,
+        "chat_template_kwargs": kwargs,
         "stream_options": { "include_usage": true },
     })
 }
 
-/// POSTs the request and reads the SSE stream, calling `delta` on the
-/// cell every batch and returning what the server reported. Blocking:
+/// POSTs the request and reads the SSE stream, calling `delta_thinking`
+/// on the cell every batch of reasoning and `delta` every batch of
+/// answer, and returning what the server reported. Blocking:
 /// it runs on `aio::rt()`'s blocking pool.
 fn stream_chat(body: &aio::serde_json::Value, url: &str, h: &aio::Handle<Chat>, epoch: u64) -> Result<u64, String> {
     if STREAM_GEN.load(Ordering::Relaxed) != epoch {
@@ -289,9 +334,11 @@ fn stream_chat(body: &aio::serde_json::Value, url: &str, h: &aio::Handle<Chat>, 
         return Err(format!("HTTP {status}: {}", text.trim()));
     }
     let mut reader = std::io::BufReader::new(res.into_body().into_reader());
+    let mut think = String::new();
     let mut batch = String::new();
     let mut tokens = 0u64;
     let mut line = String::new();
+    let mut first_think = true;
     let mut first = true;
     loop {
         if STREAM_GEN.load(Ordering::Relaxed) != epoch {
@@ -302,16 +349,25 @@ fn stream_chat(body: &aio::serde_json::Value, url: &str, h: &aio::Handle<Chat>, 
         if n == 0 {
             break;
         }
-        if let Some(SseEvent::Error(msg)) = sse_line(&line, &mut batch, &mut tokens) {
+        if let Some(SseEvent::Error(msg)) = sse_line(&line, &mut think, &mut batch, &mut tokens) {
             return Err(msg);
         }
-        // The first batch goes at once: the reply starts moving, and the
-        // window's first-token time stays honest.
-        if (!first && batch.len() >= 24) || (first && !batch.is_empty()) {
+        // The first batch of each channel goes at once: the reply starts
+        // moving, and the window's first-token time stays honest.
+        if (first_think && !think.is_empty()) || (!first_think && think.len() >= 24) {
+            first_think = false;
+            let take = std::mem::take(&mut think);
+            _ = h.delta_thinking(take);
+        }
+        if (first && !batch.is_empty()) || (!first && batch.len() >= 24) {
             first = false;
             let take = std::mem::take(&mut batch);
             _ = h.delta(take);
         }
+    }
+    if !think.is_empty() {
+        let take = std::mem::take(&mut think);
+        _ = h.delta_thinking(take);
     }
     if !batch.is_empty() {
         let take = std::mem::take(&mut batch);
@@ -412,6 +468,83 @@ fn progress_line(got: u64, rate: f64) -> String {
         }
     }
     s
+}
+
+/// What one engine log line says about the load: the phase in the
+/// engine's own words, and how far along it is, 0..=100. `None` when the
+/// line says nothing about the load. The caller keeps the percent
+/// monotonic: the log's phases overlap — the n-gram copy settles beside
+/// the last layers — and the bar only ever moves forward.
+fn load_step(line: &str) -> Option<(String, u8)> {
+    // The packs verify before anything maps them. The model's payload is
+    // tens of GB; the drafter's is a fraction of one — and the drafter's
+    // verify is the load's last move, so the same line shape lands in two
+    // places. "verified … skipped" is the fast path, "checked in … s" the
+    // hashing pass: both speak of the same phase.
+    if line.contains("payload bytes") && (line.contains("verified") || line.contains("checked in")) {
+        let bytes: u64 = payload_digits(line).unwrap_or(0);
+        return Some(if bytes > 1_000_000_000 {
+            ("Verifying the weights".into(), 2)
+        } else {
+            ("Loading the drafter".into(), 99)
+        });
+    }
+    if line.contains("n-gram table:") && line.contains("shards") {
+        return Some(("Mapping the n-gram table".into(), 4));
+    }
+    if line.contains("load: kits") {
+        return Some(("Kernels ready".into(), 9));
+    }
+    if line.contains("token table (embedding)") {
+        return Some(("Reading the token table".into(), 12));
+    }
+    if line.contains("load: embedding, mixer, head") {
+        return Some(("Heads and mixer loaded".into(), 16));
+    }
+    if let Some((_, rest)) = line.split_once("loaded layer ") {
+        // "rank 1/1 loaded layer 12/48": the one line that walks —
+        // 16 + 80·n/m carries the layers across the load's long middle.
+        let mut sides = rest.split('/');
+        let now = sides.next()?.split_whitespace().next()?.parse::<u32>().ok()?;
+        let all = sides.next()?.split_whitespace().next()?.parse::<u32>().ok()?;
+        if all == 0 || now > all {
+            return None;
+        }
+        let pct = 16 + (80 * now / all) as u8;
+        return Some((format!("Loading layers {now}/{all}"), pct));
+    }
+    if line.contains("load: layers") {
+        return Some(("Layers on the card".into(), 96));
+    }
+    if line.contains("n-gram table warm:") || line.contains("n-gram table held") || line.contains("n-gram rows built") {
+        return Some(("Warming the n-gram table".into(), 97));
+    }
+    if line.contains("n-gram table settled") {
+        return Some(("Mapping the n-gram table to the card".into(), 98));
+    }
+    if line.contains("dflash2: drafter") {
+        return Some(("Loading the drafter".into(), 99));
+    }
+    if line.contains("serving ") && line.contains("/v1") {
+        return Some(("Ready to answer".into(), 99));
+    }
+    None
+}
+
+/// The pack's payload size: the digits just before "payload bytes" in a
+/// fitq log line — the size leads, the words follow.
+fn payload_digits(line: &str) -> Option<u64> {
+    let (head, _) = line.split_once("payload bytes")?;
+    let digits: String = head
+        .chars()
+        .rev()
+        .skip_while(|c| c.is_whitespace())
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    digits.parse().ok()
 }
 
 /// The chart's bars: each reply's speed as (tokens, style). The newest bar
@@ -633,10 +766,12 @@ impl Chat {
         self.error = None;
         self.sent_at = cx.now();
         let history = recent(&self.messages[..self.messages.len() - 1]).to_vec();
+        let reasoning = self.reasoning.clone();
+        let max_tokens = self.max_tokens;
         let epoch = STREAM_GEN.fetch_add(1, Ordering::Relaxed) + 1;
         cx.run(Effect::new("chat", move |h: Handle<Chat>| async move {
             let cfg = EngineCfg::resolve();
-            let body = chat_request(&cfg, &history);
+            let body = chat_request(&cfg, &history, &reasoning, max_tokens);
             let url = format!("{}/v1/chat/completions", cfg.base());
             let h2 = h.clone();
             let streamed = aio::rt().spawn_blocking(move || stream_chat(&body, &url, &h2, epoch)).await;
@@ -649,11 +784,22 @@ impl Chat {
         Ok(())
     }
 
-    /// One batch of the reply, as it streams in. The first batch that
-    /// fills the assistant message also stamps the first-token time.
+    /// One batch of the reply's reasoning, as it streams in. The first
+    /// token of either channel stamps the first-token time — and only
+    /// the first: a later channel never overwrites it.
+    pub fn delta_thinking(&mut self, cx: &Cx, text: String) {
+        if self.busy && let Some(last) = self.messages.last_mut() {
+            if last.thinking.is_empty() && last.text.is_empty() && !text.is_empty() {
+                self.last_ttft_ms = cx.now().saturating_sub(self.sent_at).max(0) as u64;
+            }
+            last.thinking.push_str(&text);
+        }
+    }
+
+    /// One batch of the reply's answer, as it streams in.
     pub fn delta(&mut self, cx: &Cx, text: String) {
         if self.busy && let Some(last) = self.messages.last_mut() {
-            if last.text.is_empty() && !text.is_empty() {
+            if last.text.is_empty() && last.thinking.is_empty() && !text.is_empty() {
                 self.last_ttft_ms = cx.now().saturating_sub(self.sent_at).max(0) as u64;
             }
             last.text.push_str(&text);
@@ -768,6 +914,28 @@ impl Chat {
         Ok(())
     }
 
+    /// The picker: how deeply the model thinks before answering — the
+    /// Qwen4 template's four efforts. Free at any moment: a reply in
+    /// flight keeps the level it was sent with, the next one takes the
+    /// new one. The engine never needs a restart.
+    pub fn pick_reasoning(&mut self, level: String) -> aio::Result {
+        aio::ensure!(
+            ["off", "low", "high", "xhigh"].contains(&level.as_str()),
+            "no such reasoning level"
+        );
+        self.reasoning = level;
+        Ok(())
+    }
+
+    /// The answer budget's setter: what is typed clamps into the sane range
+    /// — the 32K context is the hard bound above, and a floor keeps a stray
+    /// zero from starving every reply. Garbage changes nothing.
+    pub fn set_max_tokens(&mut self, value: String) {
+        if let Ok(n) = value.trim().parse::<u32>() {
+            self.max_tokens = n.clamp(256, 32768);
+        }
+    }
+
     /// Starts the prepare flow: the model plan (download what is missing,
     /// hash what was downloaded), then the engine on the picked GPU.
     pub fn start_prepare(&mut self, cx: &Cx) -> aio::Result {
@@ -830,7 +998,16 @@ impl Chat {
             let starting = Arc::new(AtomicBool::new(true));
             let h_log = h.clone();
             let quiet = starting.clone();
-            _ = h.engine_starting();
+            // The bar's clock: wall-clock ms now — an effect has no `Cx`,
+            // and the cell wants a time that means the same everywhere.
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as i64);
+            _ = h.engine_starting(now);
+            // The reply's answer quota (each request's max_tokens) is kept
+            // aside: reasoning gets its own, larger room on top of it,
+            // clamped by the window — a deep think can never starve the
+            // answer to nothing, and a loop cannot run forever.
             let cmd = aio::process::Command::new(&cfg.bin)
                 .args([
                     "serve",
@@ -845,6 +1022,8 @@ impl Chat {
                     "1",
                     "--kv-cache",
                     "fp8",
+                    "--thinking-reserve",
+                    "16384",
                     "--host",
                     cfg.host.as_str(),
                     "--port",
@@ -866,8 +1045,25 @@ impl Chat {
                     // works at any moment — the wait is never a trap.
                     let url = format!("{}/health", cfg.base());
                     let mut ready = false;
+                    let mut died: Option<String> = None;
                     for _ in 0..600 {
-                        aio::time::sleep(Duration::from_secs(2)).await;
+                        // One tick: the engine's exit races the clock. An
+                        // engine that dies early says why in its log lines —
+                        // the window learns in seconds, it does not stare at
+                        // "starting" for the whole 20 minutes. aio's wait is
+                        // re-askable: a cut-short tick leaves its reaper
+                        // running, and the next tick picks the same wait up.
+                        match aio::time::timeout(Duration::from_secs(2), child.wait()).await {
+                            Ok(Ok(status)) => {
+                                died = Some(format!("engine exited: {status} — see the engine log"));
+                                break;
+                            }
+                            Ok(Err(e)) => {
+                                died = Some(format!("engine could not be waited on: {e}"));
+                                break;
+                            }
+                            Err(_) => {}
+                        }
                         if let Ok(body) = aio::fetch(&url).await
                             && health_ok(&body) {
                                 ready = true;
@@ -875,6 +1071,10 @@ impl Chat {
                             }
                     }
                     starting.store(false, Ordering::Relaxed);
+                    if let Some(why) = died {
+                        _ = h.engine_exited(why);
+                        return;
+                    }
                     if !ready {
                         _ = h.engine_failed("no healthy server within 20 min — see the engine log".to_string());
                         return;
@@ -915,6 +1115,8 @@ impl Chat {
         if self.engine != STOPPED {
             self.engine = STOPPED.into();
             self.engine_log = vec![];
+            self.load_phase = String::new();
+            self.load_pct = 0;
         }
         self.preparing = false;
     }
@@ -966,23 +1168,38 @@ impl Chat {
     }
 
     pub fn engine_line(&mut self, line: String) {
-        if self.engine == STARTING {
-            self.engine_log.push(line);
-            let n = self.engine_log.len();
-            if n > 6 {
-                self.engine_log.drain(..n - 6);
-            }
+        if self.engine != STARTING {
+            return;
+        }
+        // The bar reads the log's phases: whatever the line says about
+        // the load moves the phase, and the percent only ever grows —
+        // the log's phases overlap, and the bar never walks backwards.
+        if let Some((phase, pct)) = load_step(&line) {
+            self.load_phase = phase;
+            self.load_pct = self.load_pct.max(pct);
+        }
+        self.engine_log.push(line);
+        let n = self.engine_log.len();
+        if n > 6 {
+            self.engine_log.drain(..n - 6);
         }
     }
 
-    pub fn engine_starting(&mut self) {
+    /// The engine begins: the bar starts from this instant. `started_at`
+    /// is wall-clock ms — the effect's own clock; a method never touches
+    /// the world, and the cell wants a time that means the same anywhere.
+    pub fn engine_starting(&mut self, started_at: i64) {
         self.engine = STARTING.into();
         self.engine_log = vec![];
         self.error = None;
+        self.load_phase = "Starting the engine".into();
+        self.load_pct = 0;
+        self.load_started = started_at;
     }
 
     pub fn engine_ready(&mut self) {
         self.engine = READY.into();
+        self.load_pct = 100;
     }
 
     pub fn engine_failed(&mut self, msg: String) {
@@ -1043,6 +1260,8 @@ fn Header() -> View {
                 span { class: "model-note", "Qwen4 35B-A3B · FITQ 4.00 bpw · DFlash2" }
                 div { class: "top-actions",
                     GpuPicker {}
+                    ReasoningPicker {}
+                    MaxTokensPicker {}
                     span { class: "engine-state {engine}", "data-t": "engine", "{engine}" }
                     if fetching.get() {
                         Button { "data-t": "dl-cancel", variant: Variant::Ghost, size: Size::Sm,
@@ -1062,9 +1281,48 @@ fn Header() -> View {
                     }
                 }
             }
+            LoadBar {}
             if !logtext.get().is_empty() {
                 pre { class: "engine-log", "data-t": "engine-log", "{logtext}" }
             }
+        }
+    }
+}
+
+/// The engine's load, while it comes up: the phase the engine log names,
+/// the bar, and a clock that ticks every second — the engine's quiet
+/// stretches run to a minute and a half, and a still screen reads as a
+/// frozen one.
+#[component]
+fn LoadBar() -> View {
+    let engine = part(|c| &c.engine);
+    let phase = part(|c| &c.load_phase);
+    let pct = part(|c| &c.load_pct);
+    let started = part(|c| &c.load_started);
+    let starting = memo(move || engine.with(|e| e == STARTING));
+    let beat = signal(|| 0u64);
+    use_interval(Duration::from_secs(1), starting, move || beat.set(beat.get() + 1));
+    // The clock's hand is the beat: each tick re-reads the wall. A load
+    // that never began (0) shows no clock — old state, not a long wait.
+    let elapsed = memo(move || {
+        let _ = beat.get();
+        if !starting.get() || started.get() <= 0 {
+            return String::new();
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        let secs = ((now - started.get()) / 1000).max(0) as u64;
+        format!("{}:{:02} elapsed", secs / 60, secs % 60)
+    });
+    rsx! {
+        if starting.get() {
+            section { class: "load", "data-t": "load",
+                div { class: "load-head",
+                    strong { "data-t": "load-phase", "{phase.get()}" }
+                    span { class: "load-line", "data-t": "load-elapsed", "{elapsed.get()}" }
+                }
+                Progress { value: Some(pct.get() as f64), max: 100.0, show_value: true } }
         }
     }
 }
@@ -1088,13 +1346,51 @@ fn GpuPicker() -> View {
         if !empty.get() {
             div { class: "gpu-pick",
                 Field { label: "GPU",
-                    Select { "data-t": "gpu", value: gpu.get(), disabled: locked.get(),
+                    Select { "data-t": "gpu", "aria-label": "GPU", value: gpu.get(), disabled: locked.get(),
                         onchange: move |v| _ = act!(pick_gpu(v)), options: options.get() } }
                 Button { "data-t": "gpus-refresh", "aria-label": "Refresh GPUs",
                     variant: Variant::Ghost, size: Size::Sm,
                     onclick: move |_| _ = act!(refresh_gpus()), "↻" }
             }
         }
+    }
+}
+
+/// The picker's four choices: the template's efforts, in order.
+fn reasoning_options() -> Vec<Opt> {
+    [("off", "Off"), ("low", "Low"), ("high", "High"), ("xhigh", "XHigh")]
+        .iter()
+        .map(|(value, label)| Opt { label: (*label).into(), ..Opt::from(value.to_string()) })
+        .collect()
+}
+
+/// The reasoning picker: how deeply the model thinks before answering.
+/// Off is the recipe's default; a level trades answer time for depth.
+#[component]
+fn ReasoningPicker() -> View {
+    let reasoning = part(|c| &c.reasoning);
+    rsx! {
+        div { class: "reason-pick",
+            Field { label: "Reasoning",
+                Select { "data-t": "reasoning", "aria-label": "Reasoning", value: reasoning.get(),
+                    onchange: move |v| _ = act!(pick_reasoning(v)), options: reasoning_options() } } }
+    }
+}
+
+/// The answer budget: max_tokens limits the reply's answer — the engine's
+/// thinking reserve gives reasoning its own, larger room. Typed numbers
+/// clamp into 256..=32768; the field shows what the next reply will use.
+#[component]
+fn MaxTokensPicker() -> View {
+    let max_tokens = part(|c| &c.max_tokens);
+    let text = memo(move || max_tokens.get().to_string());
+    rsx! {
+        div { class: "tokens-pick",
+            Field { label: "Max tokens",
+                Input { "data-t": "max-tokens", "aria-label": "Max tokens", r#type: "number",
+                    "min": "256", "max": "32768",
+                    value: Some(text.get()),
+                    onchange: move |v| _ = act!(set_max_tokens(v)) } } }
     }
 }
 
@@ -1193,7 +1489,10 @@ fn Conversation() -> View {
     let messages = part(|c| &c.messages);
     let busy = part(|c| &c.busy);
     let error = part(|c| &c.error);
-    let end = memo(move || messages.with(|m| format!("{}-{}", m.len(), m.last().map(|x| x.text.len()).unwrap_or(0))));
+    let end = memo(move || messages.with(|m| match m.last() {
+        Some(x) => format!("{}-{}-{}", m.len(), x.thinking.len(), x.text.len()),
+        None => format!("{}-0-0", m.len()),
+    }));
     rsx! {
         section { class: "chat", "data-t": "chat",
             if messages.with(|m| m.is_empty()) {
@@ -1220,13 +1519,19 @@ fn Conversation() -> View {
     }
 }
 
-/// One turn: who said it, and what.
+/// One turn: who said it, what it thought (when reasoning is on), and
+/// what.
 #[component]
 fn Bubble(m: Message) -> View {
     let cls = if m.role == "user" { "msg user" } else { "msg assistant" };
     rsx! {
         div { class: "{cls}",
             span { class: "who", "{m.role}" }
+            if !m.thinking.is_empty() {
+                div { class: "thinking", "data-t": "thinking",
+                    span { class: "think-tag", "thinking" }
+                    div { class: "think-body", "{m.thinking}" } }
+            }
             div { class: "text", "{m.text}" }
         }
     }
@@ -1281,23 +1586,32 @@ mod tests {
     use aio::serde_json::json;
     use aio::testing::{seeded_source, Mount, TestCells};
 
-    /// The SSE parser on the engine's real chunk shapes.
+    /// The SSE parser on the engine's real chunk shapes: reasoning goes
+    /// to its own channel, the answer to another, the count from usage.
     #[test]
     fn the_sse_parser_batches_and_counts() {
+        let mut thinking = String::new();
         let mut batch = String::new();
         let mut tokens = 0;
-        assert!(sse_line(": keep-alive", &mut batch, &mut tokens).is_none());
-        assert!(sse_line("data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}", &mut batch, &mut tokens).is_none());
+        assert!(sse_line(": keep-alive", &mut thinking, &mut batch, &mut tokens).is_none());
+        assert!(sse_line("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Hmm, \"}}]}", &mut thinking, &mut batch, &mut tokens).is_none());
+        assert!(sse_line("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"try 17*23\"}}]}", &mut thinking, &mut batch, &mut tokens).is_none());
+        assert_eq!(thinking, "Hmm, try 17*23");
+        assert_eq!(batch, "", "reasoning never lands in the answer");
+        assert!(sse_line("data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}", &mut thinking, &mut batch, &mut tokens).is_none());
         assert_eq!(batch, "Hello");
-        assert!(sse_line("data: {\"choices\":[{\"delta\":{\"content\":\" world, enough\"}}]}", &mut batch, &mut tokens).is_none());
+        assert!(sse_line("data: {\"choices\":[{\"delta\":{\"content\":\" world, enough\"}}]}", &mut thinking, &mut batch, &mut tokens).is_none());
         assert_eq!(batch, "Hello world, enough");
-        assert!(sse_line("data: {\"choices\":[],\"usage\":{\"completion_tokens\":42}}", &mut batch, &mut tokens).is_none());
+        assert!(sse_line("data: {\"choices\":[],\"usage\":{\"completion_tokens\":42}}", &mut thinking, &mut batch, &mut tokens).is_none());
         assert_eq!(tokens, 42);
-        assert_eq!(sse_line("data: [DONE]", &mut batch, &mut tokens), Some(SseEvent::Done));
-        assert!(sse_line("data: {\"error\":{\"message\":\"context exceeded\"}}", &mut batch, &mut tokens).is_some());
+        assert_eq!(sse_line("data: [DONE]", &mut thinking, &mut batch, &mut tokens), Some(SseEvent::Done));
+        assert!(sse_line("data: {\"error\":{\"message\":\"context exceeded\"}}", &mut thinking, &mut batch, &mut tokens).is_some());
     }
 
-    /// The request is the recipe's: greedy, thinking off, usage streamed.
+    /// The request is the recipe's: greedy, the picked reasoning level,
+    /// the answer budget, usage streamed. Off is the template's
+    /// `enable_thinking: false` with no effort; a level rides
+    /// `enable_thinking: true` with it.
     #[test]
     fn the_request_is_the_recipes() {
         let cfg = EngineCfg {
@@ -1309,13 +1623,21 @@ mod tests {
             model_id: "Qwen4-35B-A3B-FITQ-4.00bpw".into(),
         };
         let history = vec![Message::user("hi".into())];
-        let v = chat_request(&cfg, &history);
-        assert_eq!(v["temperature"], 0);
-        assert_eq!(v["stream"], true);
-        assert_eq!(v["chat_template_kwargs"]["enable_thinking"], false);
-        assert_eq!(v["stream_options"]["include_usage"], true);
-        assert_eq!(v["messages"][0]["role"], "user");
-        assert_eq!(v["messages"][0]["content"], "hi");
+        let off = chat_request(&cfg, &history, "off", 4096);
+        assert_eq!(off["temperature"], 0);
+        assert_eq!(off["stream"], true);
+        assert_eq!(off["max_tokens"], 4096, "the answer budget rides the request");
+        assert_eq!(off["chat_template_kwargs"]["enable_thinking"], false);
+        assert!(off["chat_template_kwargs"].get("reasoning_effort").is_none(), "off carries no effort");
+        assert_eq!(off["stream_options"]["include_usage"], true);
+        assert_eq!(off["messages"][0]["role"], "user");
+        assert_eq!(off["messages"][0]["content"], "hi");
+        for level in ["low", "high", "xhigh"] {
+            let v = chat_request(&cfg, &history, level, 16384);
+            assert_eq!(v["chat_template_kwargs"]["enable_thinking"], true);
+            assert_eq!(v["chat_template_kwargs"]["reasoning_effort"], level);
+            assert_eq!(v["max_tokens"], 16384);
+        }
     }
 
     /// The health probe reads both shapes the server answers with.
@@ -1386,6 +1708,91 @@ mod tests {
         assert_eq!(progress_line(1000, 0.0), "1000 B of 40.43 GB");
     }
 
+    /// The load bar reads the engine log: every phase line of the recipe's
+    /// load lands where it walked, and a line that says nothing about the
+    /// load moves nothing.
+    #[test]
+    fn the_load_steps_read_the_engine_log() {
+        let step = |l: &str| load_step(l);
+        // The model pack's verify: tens of GB, the load's first move. The
+        // hashing pass speaks the same phase in other words.
+        assert_eq!(
+            step("info: fitq: 33166 records, 39943662848 payload bytes: payload verified just now (record model.fitq); skipped"),
+            Some(("Verifying the weights".to_string(), 2))
+        );
+        assert_eq!(
+            step("info: fitq: 33166 records, 39943662848 payload bytes checked in 41.2 s on 16 threads"),
+            Some(("Verifying the weights".to_string(), 2))
+        );
+        // The drafter's pack is the same shape under a GB — and its
+        // verify is the load's last move.
+        assert_eq!(
+            step("info: fitq: 128 records, 455648512 payload bytes: payload verified just now (record drafter.fitq); skipped"),
+            Some(("Loading the drafter".to_string(), 99))
+        );
+        assert_eq!(
+            step("info: flashnext: n-gram table: 128 shards, stored int8row [160003584, 128] in all"),
+            Some(("Mapping the n-gram table".to_string(), 4))
+        );
+        assert_eq!(
+            step("info: flashnext: load: kits (kernels, n-gram table mapped) 17.1 s (load so far 17.1 s)"),
+            Some(("Kernels ready".to_string(), 9))
+        );
+        assert_eq!(
+            step("info: flashnext: token table (embedding) [248320, 2048]: 248320 rows of 2048"),
+            Some(("Reading the token table".to_string(), 12))
+        );
+        assert_eq!(
+            step("info: flashnext: load: embedding, mixer, head 14.8 s (load so far 31.9 s)"),
+            Some(("Heads and mixer loaded".to_string(), 16))
+        );
+        // The one line that walks: 16 + 80·n/m.
+        assert_eq!(
+            step("info: flashnext: rank 1/1 loaded layer 1/48"),
+            Some(("Loading layers 1/48".to_string(), 17))
+        );
+        assert_eq!(
+            step("info: flashnext: rank 1/1 loaded layer 24/48"),
+            Some(("Loading layers 24/48".to_string(), 56))
+        );
+        assert_eq!(
+            step("info: flashnext: rank 1/1 loaded layer 48/48"),
+            Some(("Loading layers 48/48".to_string(), 96))
+        );
+        assert_eq!(
+            step("info: flashnext: load: layers 162.8 s (load so far 194.8 s)"),
+            Some(("Layers on the card".to_string(), 96))
+        );
+        // The warm copy settles beside the last layers: 97, then 98.
+        assert_eq!(
+            step("info: flashnext: n-gram table warm: 20800465920 bytes read in 183812 ms"),
+            Some(("Warming the n-gram table".to_string(), 97))
+        );
+        assert_eq!(
+            step("info: flashnext: n-gram table held in anonymous memory (TF_FLASHNEXT_PLE_HOLD=anon): 20800465920 bytes at 0x7f0000000000-0x7f04ffffffff, copied on 16 threads, not locked (anon)"),
+            Some(("Warming the n-gram table".to_string(), 97))
+        );
+        assert_eq!(
+            step("info: flashnext: n-gram rows built on the card (TF_FLASHNEXT_PLE_HOLD=anon=1): the table's 20800465920 bytes mapped for it in 6800 ms"),
+            Some(("Warming the n-gram table".to_string(), 97))
+        );
+        assert_eq!(
+            step("info: flashnext: load: n-gram table settled, card mapping 6.8 s (load so far 201.5 s)"),
+            Some(("Mapping the n-gram table to the card".to_string(), 98))
+        );
+        assert_eq!(
+            step("info: dflash2: drafter from /opt/models/Qwen4-DFlash2-FITQ"),
+            Some(("Loading the drafter".to_string(), 99))
+        );
+        assert_eq!(
+            step("[tensorfold] serving Qwen4-35B-A3B-FITQ-4.00bpw at http://127.0.0.1:8000/v1 (loaded in 202.8s)"),
+            Some(("Ready to answer".to_string(), 99))
+        );
+        // Lines that say nothing about the load move nothing.
+        assert_eq!(step("warning: libtfgrammar.so is required for grammar constraints"), None);
+        assert_eq!(step("info: cuda: device 0: RTX PRO 4000 Blackwell"), None);
+    }
+
     /// The chart: one bar per reply, visible heights, the newest at full
     /// strength; the speed history keeps its last 24.
     #[test]
@@ -1428,8 +1835,10 @@ mod tests {
         assert_eq!(h.state().draft, "");
         assert!(h.send().is_err(), "one request at a time");
 
+        h.delta_thinking("Let me think.".into()).unwrap();
         h.delta("Hello!".into()).unwrap();
         h.delta(" How are you?".into()).unwrap();
+        assert_eq!(h.state().messages[1].thinking, "Let me think.", "the thought lands beside the answer");
         assert_eq!(h.state().messages[1].text, "Hello! How are you?");
         h.finished(30).unwrap();
         assert!(!h.state().busy);
@@ -1497,6 +1906,104 @@ mod tests {
         h.model_present().unwrap();
         assert!(h.state().model_ready);
         assert!(!h.state().preparing);
+    }
+
+    /// The reasoning picker: the template's four levels land, anything
+    /// else is refused, and the pick is free while the engine runs — a
+    /// reply in flight keeps the level it was sent with.
+    #[test]
+    fn the_reasoning_pick_keeps_the_four_levels() {
+        let mut t = TestCells::new();
+        let h = t.seeded::<Chat>(json!({}));
+        assert_eq!(h.state().reasoning, "off", "the recipe's default: no thinking");
+        h.engine_ready().unwrap();
+        for level in ["low", "high", "xhigh"] {
+            h.pick_reasoning(level.into()).unwrap();
+            assert_eq!(h.state().reasoning, level);
+        }
+        assert!(h.pick_reasoning("medium".into()).is_err(), "the template knows four levels");
+        h.pick_reasoning("off".into()).unwrap();
+        assert_eq!(h.state().reasoning, "off");
+    }
+
+    /// The answer budget: what is typed clamps into the sane range — a
+    /// floor keeps a stray zero from starving every reply, the 32K context
+    /// is the hard bound above — and garbage changes nothing.
+    #[test]
+    fn the_answer_budget_clamps_what_is_typed() {
+        let mut t = TestCells::new();
+        let h = t.seeded::<Chat>(json!({}));
+        assert_eq!(h.state().max_tokens, 16384, "four times the engine's default");
+        h.set_max_tokens("32000".into()).unwrap();
+        assert_eq!(h.state().max_tokens, 32000);
+        h.set_max_tokens("0".into()).unwrap();
+        assert_eq!(h.state().max_tokens, 256, "a stray zero cannot starve a reply");
+        h.set_max_tokens("999999".into()).unwrap();
+        assert_eq!(h.state().max_tokens, 32768, "the window is the hard bound");
+        h.set_max_tokens("lots".into()).unwrap();
+        assert_eq!(h.state().max_tokens, 32768, "garbage changes nothing");
+    }
+
+    /// The load bar's cell logic: a start begins the walk from zero, the
+    /// log's lines move the phase and only ever grow the percent, a stop
+    /// clears it, and readiness finishes it.
+    #[test]
+    fn the_load_walks_forward_and_resets() {
+        let mut t = TestCells::new();
+        let h = t.seeded::<Chat>(json!({}));
+        h.engine_starting(1_000).unwrap();
+        assert_eq!(h.state().engine, STARTING);
+        assert_eq!(h.state().load_phase, "Starting the engine");
+        assert_eq!(h.state().load_pct, 0);
+        assert_eq!(h.state().load_started, 1_000);
+
+        h.engine_line("info: fitq: 33166 records, 39943662848 payload bytes: payload verified; skipped".into()).unwrap();
+        assert_eq!(h.state().load_phase, "Verifying the weights");
+        assert_eq!(h.state().load_pct, 2);
+        h.engine_line("info: flashnext: rank 1/1 loaded layer 12/48".into()).unwrap();
+        assert_eq!(h.state().load_phase, "Loading layers 12/48");
+        assert_eq!(h.state().load_pct, 36);
+        // The warm copy settles while layers still walk: the phase names
+        // the newest line, the bar keeps the farther point.
+        h.engine_line("info: flashnext: n-gram table warm: 1 bytes read in 1 ms".into()).unwrap();
+        assert_eq!(h.state().load_phase, "Warming the n-gram table");
+        assert_eq!(h.state().load_pct, 97);
+        h.engine_line("info: flashnext: rank 1/1 loaded layer 20/48".into()).unwrap();
+        assert_eq!(h.state().load_phase, "Loading layers 20/48", "the phase follows the log");
+        assert_eq!(h.state().load_pct, 97, "the bar never walks back");
+        // A line outside the load moves nothing.
+        h.engine_line("warning: libtfgrammar.so is required".into()).unwrap();
+        assert_eq!(h.state().load_phase, "Loading layers 20/48");
+        // Lines after the engine is up are not the load's anymore.
+        h.engine_ready().unwrap();
+        assert_eq!(h.state().load_pct, 100);
+        h.engine_line("info: flashnext: rank 1/1 loaded layer 1/48".into()).unwrap();
+        assert_eq!(h.state().load_pct, 100, "a late line cannot rewind the bar");
+
+        h.engine_starting(2_000).unwrap();
+        assert_eq!(h.state().load_pct, 0, "a new start begins from zero");
+        assert_eq!(h.state().load_started, 2_000);
+        h.engine_line("info: flashnext: load: kits (kernels) 1.0 s".into()).unwrap();
+        assert_eq!(h.state().load_pct, 9);
+        h.stop_engine().unwrap();
+        assert_eq!(h.state().load_phase, "");
+        assert_eq!(h.state().load_pct, 0);
+    }
+
+    /// State saved before the picker existed loads whole: a message
+    /// without `thinking` and a cell without `reasoning` fall to their
+    /// defaults — the talk survives the upgrade.
+    #[test]
+    fn saved_state_without_the_picker_loads() {
+        let m: Message = aio::serde_json::from_str(r#"{"role":"user","text":"hi"}"#).unwrap();
+        assert_eq!(m.thinking, "");
+        let c: Chat = aio::serde_json::from_str(r#"{"messages":[{"role":"user","text":"hi"}]}"#).unwrap();
+        assert_eq!(c.reasoning, "off", "the missing pick lands on the default");
+        assert_eq!(c.messages[0].text, "hi");
+        assert_eq!(c.max_tokens, 16384, "the missing budget lands on the default");
+        assert_eq!(c.load_phase, "Starting the engine");
+        assert_eq!(c.load_pct, 0);
+        assert_eq!(c.load_started, 0, "the talk survives the upgrade");
     }
 
     /// The GPUs: the picker's pick is kept when it still exists, replaced
@@ -1568,7 +2075,7 @@ mod tests {
                     "busy": true,
                     "messages": [
                         { "role": "user", "text": "hi" },
-                        { "role": "assistant", "text": "Hello!" }
+                        { "role": "assistant", "text": "Hello!", "thinking": "Hmm…" }
                     ],
                     "last_tokens": 12,
                     "last_ms": 400,
@@ -1591,8 +2098,12 @@ mod tests {
         assert_eq!(ui.count(".chart .bar"), 2, "one bar per reply");
         assert!(ui.text("speed-meta").contains("best 300"), "the history reads");
         assert_eq!(ui.value("gpu"), "1", "the picked GPU shows");
+        assert_eq!(ui.value("reasoning"), "off", "the recipe's default shows");
+        assert_eq!(ui.count(".msg .thinking"), 1, "what it thought shows beside the answer");
         assert!(ui.text("api-url").contains("/v1"), "the endpoint any client uses");
         assert!(ui.text("api-model").contains("Qwen4-35B-A3B-FITQ-4.00bpw"));
+        assert!(!ui.present("load"), "no load bar once the engine is up");
+        assert_eq!(ui.value("max-tokens"), "16384", "the answer budget shows");
     }
 
     /// The window mid-download: the card names the file, shows the plan's
@@ -1638,6 +2149,7 @@ mod tests {
         assert!(!ui.present("prepare"), "nothing is downloading yet");
         assert!(ui.present("start-engine"), "Start is offered while idle");
         assert!(!ui.present("stop-engine"), "no engine to stop yet");
+        assert!(!ui.present("load"), "no load bar while the engine sleeps");
 
         // The plan begins: dl -> fetching, preparing -> true, committed as
         // an effect would. The download card must appear, Start must yield.
@@ -1661,5 +2173,7 @@ mod tests {
         assert!(ui.present("stop-engine"), "Stop appears as the engine starts");
         assert_eq!(ui.text("engine"), STARTING, "the engine's state reads");
         assert!(!ui.present("start-engine"), "Start stays away while it starts");
+        assert!(ui.present("load"), "the load bar shows while the engine starts");
+        assert_eq!(ui.text("load-phase"), "Starting the engine");
     }
 }

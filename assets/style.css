@@ -68,6 +68,16 @@ div.gpu-pick select {
   font-size: 0.75rem;
 }
 
+div.reason-pick {
+  display: flex;
+  align-items: center;
+}
+
+div.reason-pick select {
+  max-width: 6.5rem;
+  font-size: 0.75rem;
+}
+
 span.engine-state {
   display: inline-flex;
   align-items: center;
@@ -194,6 +204,33 @@ span.prepare-line {
   font-variant-numeric: tabular-nums;
 }
 
+/* ---- the engine's load: phase, clock, bar ---- */
+
+section.load {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.65rem 0.95rem;
+  margin-top: 0.55rem;
+  border: 1px solid rgba(128, 128, 128, 0.18);
+  border-radius: 14px;
+  background: rgba(128, 128, 128, 0.055);
+}
+
+div.load-head {
+  display: flex;
+  align-items: baseline;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+  font-size: 0.82rem;
+}
+
+span.load-line {
+  font-size: 0.72rem;
+  opacity: 0.65;
+  font-variant-numeric: tabular-nums;
+}
+
 /* ---- conversation ---- */
 
 section.chat {
@@ -253,6 +290,31 @@ div.msg.assistant {
 div.msg.assistant .text {
   border: 1px solid rgba(128, 128, 128, 0.16);
   border-bottom-left-radius: 5px;
+}
+
+/* What the model thought before answering, when reasoning is on:
+   dimmed beside the answer, never in its place. */
+div.msg .thinking {
+  border-left: 2px solid rgba(128, 128, 128, 0.35);
+  margin: 0.15rem 0 0.3rem 0.35rem;
+  padding: 0.1rem 0 0.1rem 0.6rem;
+  font-size: 0.85em;
+  opacity: 0.62;
+}
+
+div.msg .think-tag {
+  display: block;
+  font-size: 0.62rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  opacity: 0.75;
+}
+
+div.msg .think-body {
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.4;
 }
 
 div.scroll-end {
