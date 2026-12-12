@@ -57,6 +57,23 @@ pub struct Gpu {
     pub used_mib: u64,
 }
 
+/// A FITQ pack the search found on this computer: its folder, the size of
+/// its weights, and whether they are the official pack's.
+#[aio::data]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Found {
+    pub dir: String,
+    pub bytes: u64,
+    pub official: bool,
+}
+
+/// The first run's life: nothing to ask, asking to search, searching,
+/// several packs to pick from, or nothing found.
+const SETUP_ASK: &str = "ask";
+const SETUP_SEARCHING: &str = "searching";
+const SETUP_PICK: &str = "pick";
+const SETUP_MISSING: &str = "missing";
+
 /// The engine's life, as words the window shows.
 const STOPPED: &str = "stopped";
 const STARTING: &str = "starting";
@@ -81,6 +98,8 @@ static STREAM_GEN: AtomicU64 = AtomicU64::new(0);
 /// new number, and the downloading thread lets go of its file when its
 /// number is no longer the newest — two downloads never write one file.
 static PREP_GEN: AtomicU64 = AtomicU64::new(0);
+/// The search's generation: a cancel bumps it, and the walk stops.
+static SEARCH_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// How many of the conversation's messages go to the server at most: the
 /// last turns, never the whole file — 32K context is a window, not a disk.
@@ -119,6 +138,12 @@ impl Asset {
     }
 }
 
+const PACK_NAME: &str = "Qwen4-35B-A3B-FITQ-4.00bpw";
+const DRAFT_NAME: &str = "Qwen4-35B-A3B-DFlash2-FITQ-6.00bpw";
+/// The official pack's weights: their size and their SHA-256.
+const PACK_BYTES: u64 = 39_960_516_608;
+const PACK_SHA: &str = "1197886db8cc168643509cd2ab92762ff9b76936d09a872a943ed1a69244b796";
+const ENGINE_NAME: &str = "tensorfold-native";
 const PACK_REPO: &str = "https://huggingface.co/aktor-lab/Qwen4-35B-A3B-FITQ-4.00bpw/resolve/main";
 const DRAFT_REPO: &str = "https://huggingface.co/aktor-lab/Qwen4-35B-A3B-DFlash2-FITQ-6.00bpw/resolve/main";
 
@@ -228,6 +253,24 @@ pub struct Chat {
     /// while it runs, so the window shows where the model lives.
     pub vram_mib: u64,
     pub ram_mib: u64,
+    /// Where the model and the engine were found on this computer; empty:
+    /// the default place. `model_own`: the pack is not the official one.
+    pub model_dir: String,
+    pub model_own: bool,
+    pub engine_bin: String,
+    /// The person said yes to the download: later launches go on with it.
+    pub dl_allowed: bool,
+    /// The first run's life (SETUP_*); empty: nothing to ask.
+    pub setup: String,
+    /// What the boot's look found in place, and the search's finds.
+    pub has_model: bool,
+    pub has_engine: bool,
+    pub found: Vec<Found>,
+    /// The folder the search is in right now.
+    pub search_at: String,
+    /// Bytes the download still needs, and bytes free where they would go.
+    pub dl_need: u64,
+    pub disk_free: u64,
 }
 
 /// Where the engine and the model live: every piece overridable with an
@@ -264,10 +307,16 @@ fn folder_name(dir: &str) -> String {
 }
 
 impl EngineCfg {
-    fn resolve() -> Self {
-        let bin = std::env::var("QWEN_FITQ_ENGINE_BIN").unwrap_or_else(|_| {
+    /// Where everything is, most explicit first: an environment variable,
+    /// then what the search found on this computer (`dir`, `own`, `bin`,
+    /// empty when it found none), then the default place.
+    fn of(dir: &str, own: bool, bin: &str) -> Self {
+        let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+        let some = |v: &str| (!v.is_empty()).then(|| v.to_string());
+        let bin = env("QWEN_FITQ_ENGINE_BIN").or(some(bin)).unwrap_or_else(|| {
             aio::paths::user_home()
-                .join("Qwen4-TensorFold-FITQ/engine/TensorFold/out/native/bin/tensorfold-native")
+                .join("Qwen4-TensorFold-FITQ/engine/TensorFold/out/native/bin")
+                .join(ENGINE_NAME)
                 .display()
                 .to_string()
         });
@@ -276,17 +325,20 @@ impl EngineCfg {
         // root and no setup.
         let shared = std::path::Path::new("/opt/models/fitq");
         let home = if shared.is_dir() { shared.to_path_buf() } else { aio::paths::xdg_data_home().join("fitq") };
-        let pack = |name: &str| home.join(name).display().to_string();
-        let own = std::env::var("QWEN_FITQ_MODEL_DIR").ok();
-        let model = own.clone().unwrap_or_else(|| pack("Qwen4-35B-A3B-FITQ-4.00bpw"));
+        let env_model = env("QWEN_FITQ_MODEL_DIR");
+        let own_pack = env_model.is_some() || (!dir.is_empty() && own);
+        let model = env_model.or(some(dir)).unwrap_or_else(|| home.join(PACK_NAME).display().to_string());
+        // The drafter beside a found pack, when one is there; else the packs' home.
+        let beside = std::path::Path::new(&model).parent().map(|p| p.join(DRAFT_NAME)).filter(|p| p.is_dir());
+        let drafter = env("QWEN_FITQ_DRAFTER_DIR")
+            .unwrap_or_else(|| beside.unwrap_or_else(|| home.join(DRAFT_NAME)).display().to_string());
         Self {
             bin,
-            drafter: std::env::var("QWEN_FITQ_DRAFTER_DIR")
-                .unwrap_or_else(|_| pack("Qwen4-35B-A3B-DFlash2-FITQ-6.00bpw")),
-            host: std::env::var("QWEN_FITQ_HOST").unwrap_or_else(|_| "127.0.0.1".into()),
-            port: std::env::var("QWEN_FITQ_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8000),
-            model_id: std::env::var("QWEN_FITQ_MODEL_ID").unwrap_or_else(|_| folder_name(&model)),
-            own_pack: own.is_some(),
+            drafter,
+            host: env("QWEN_FITQ_HOST").unwrap_or_else(|| "127.0.0.1".into()),
+            port: env("QWEN_FITQ_PORT").and_then(|p| p.parse().ok()).unwrap_or(8000),
+            model_id: env("QWEN_FITQ_MODEL_ID").unwrap_or_else(|| folder_name(&model)),
+            own_pack,
             model,
         }
     }
@@ -519,6 +571,142 @@ fn attempts(gpus: &[Gpu], picked: &str, ram_gib: u64) -> Vec<(String, Plan)> {
 fn faster_card(mode: &str, gpus: &[Gpu]) -> Option<u32> {
     let free = |g: &&Gpu| g.total_mib.saturating_sub(g.used_mib);
     gpus.iter().filter(|g| mode == HYBRID && free(g) >= GPU_ONLY_FREE_MIB).max_by_key(free).map(|g| g.index)
+}
+
+/// What a search of this computer found.
+#[derive(Debug, Default, PartialEq)]
+struct Scan {
+    packs: Vec<Found>,
+    engine: Option<String>,
+}
+
+/// Folders a search never enters: not places a model is kept.
+const SCAN_SKIP: [&str; 8] = ["proc", "sys", "dev", "node_modules", ".git", "target", "snap", "lost+found"];
+const SCAN_DEPTH: usize = 12;
+/// Weights smaller than this are a drafter, not a model.
+const MIN_PACK_BYTES: u64 = 4 << 30;
+
+/// A `.fitq` file as a find: weights of a model's size. The official
+/// pack's half-finished download (its hash file beside it, its size
+/// short) is not one — the download goes on with it instead.
+fn found_pack(dir: &std::path::Path, bytes: u64, sidecar: &str) -> Option<Found> {
+    let official = bytes == PACK_BYTES;
+    if bytes < MIN_PACK_BYTES || (!official && sidecar.contains(PACK_SHA)) {
+        return None;
+    }
+    Some(Found { dir: dir.display().to_string(), bytes, official })
+}
+
+/// The folders of `/proc/mounts` that are another machine's: network
+/// shares and user-space mounts. A search stays off them — a walk there is
+/// slow, and a 40 GB model is not run across a network.
+fn network_mounts(mounts: &str) -> Vec<std::path::PathBuf> {
+    const REMOTE: [&str; 9] = ["nfs", "nfs4", "cifs", "smb3", "smbfs", "9p", "afs", "ceph", "glusterfs"];
+    mounts
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split(' ');
+            let (at, kind) = (f.nth(1)?, f.next()?);
+            (REMOTE.contains(&kind) || kind.starts_with("fuse.")).then(|| at.replace("\\040", " ").into())
+        })
+        .collect()
+}
+
+/// Walks `roots` for FITQ packs and the engine's binary, by name and size
+/// alone: no file is opened but a pack's small hash file. Links are not
+/// followed, the `skip` folders are not entered, and `live` is asked at
+/// every folder: false ends the walk. The official pack comes first, then
+/// the largest. Blocking.
+fn scan(
+    roots: &[std::path::PathBuf],
+    skip: &[std::path::PathBuf],
+    live: &dyn Fn(&std::path::Path) -> bool,
+) -> Scan {
+    let mut out = Scan::default();
+    let mut stack: Vec<(std::path::PathBuf, usize)> = roots.iter().rev().map(|r| (r.clone(), 0)).collect();
+    while let Some((dir, depth)) = stack.pop() {
+        if !live(&dir) {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.flatten() {
+            let Ok(kind) = e.file_type() else { continue };
+            let name = e.file_name().to_string_lossy().into_owned();
+            if kind.is_dir() {
+                let path = e.path();
+                if depth < SCAN_DEPTH && !SCAN_SKIP.contains(&name.as_str()) && !skip.contains(&path) {
+                    stack.push((path, depth + 1));
+                }
+            } else if kind.is_file() && name == ENGINE_NAME {
+                out.engine.get_or_insert_with(|| e.path().display().to_string());
+            } else if kind.is_file() && name.ends_with(".fitq") {
+                let bytes = e.metadata().map_or(0, |m| m.len());
+                let sidecar = std::fs::read_to_string(dir.join("model.fitq.sha256")).unwrap_or_default();
+                out.packs.extend(found_pack(&dir, bytes, &sidecar));
+            }
+        }
+    }
+    out.packs.sort_by_key(|p| (!p.official, std::cmp::Reverse(p.bytes), p.dir.clone()));
+    out.packs.dedup();
+    out
+}
+
+/// Where a search looks: the home folder, then the places models and
+/// attached drives are kept.
+fn scan_roots() -> Vec<std::path::PathBuf> {
+    let mut roots = vec![aio::paths::user_home()];
+    roots.extend(["/opt", "/mnt", "/media", "/run/media", "/data", "/srv"].map(std::path::PathBuf::from));
+    roots.retain(|r| r.is_dir());
+    roots
+}
+
+/// Bytes free on the disk `path` will live on (its nearest folder that
+/// exists), as `df` says; 0 when it cannot say. Blocking.
+fn disk_free(path: &std::path::Path) -> u64 {
+    let at = path.ancestors().find(|p| p.exists()).unwrap_or(std::path::Path::new("/"));
+    std::process::Command::new("df")
+        .args(["-B1", "--output=avail"])
+        .arg(at)
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).lines().nth(1)?.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// What is in place for `cfg`: the model's weights whole (an own pack: any
+/// weights), the engine's binary, the bytes the plan still has to fetch
+/// and the bytes free for them. Blocking.
+fn in_place(cfg: &EngineCfg) -> (bool, bool, u64, u64) {
+    let dir = std::path::Path::new(&cfg.model);
+    let size = |p: std::path::PathBuf| std::fs::metadata(p).map_or(0, |m| m.len());
+    let model = pack_file(dir).map(size).is_some_and(|n| cfg.own_pack || n == PACK_BYTES);
+    let need = plan()
+        .iter()
+        .filter(|a| !(cfg.own_pack && a.pack))
+        .map(|a| {
+            let at = std::path::Path::new(if a.pack { &cfg.model } else { &cfg.drafter }).join(a.name);
+            a.bytes.saturating_sub(size(at))
+        })
+        .sum();
+    (model, std::path::Path::new(&cfg.bin).is_file(), need, disk_free(dir))
+}
+
+/// The engine's port is free to bind. Asked for a few seconds: an engine
+/// just stopped lets go of it within a beat. Blocking.
+fn port_free(host: &str, port: u16) -> bool {
+    (0..15).any(|n| {
+        if n > 0 {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        std::net::TcpListener::bind((host, port)).is_ok()
+    })
+}
+
+/// How to get the engine, said where it is missing.
+fn engine_missing_text(bin: &str) -> String {
+    format!(
+        "The engine is not at {bin}. Build it once: clone github.com/aktor-lab/Qwen4-TensorFold-FITQ and run ./scripts/install.sh there. Then press Start: the search finds it."
+    )
 }
 
 /// The engine's GPU memory in MiB, from nvidia-smi's per-process CSV
@@ -1028,8 +1216,8 @@ impl Chat {
         let reasoning = self.reasoning.clone();
         let max_tokens = self.max_tokens;
         let epoch = STREAM_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+        let cfg = self.cfg();
         cx.run(Effect::new("chat", move |h: Handle<Chat>| async move {
-            let cfg = EngineCfg::resolve();
             let body = chat_request(&cfg, &history, &reasoning, max_tokens);
             let url = format!("{}/v1/chat/completions", cfg.base());
             let h2 = h.clone();
@@ -1132,8 +1320,10 @@ impl Chat {
         self.dl_rate = 0.0;
         self.model_ready = false;
         self.preparing = false;
+        self.setup = String::new();
+        self.search_at = String::new();
         self.idle();
-        let _ = cx.after("boot-prepare", 400, "boot_prepare", ());
+        let _ = cx.after("boot-check", 400, "boot_check", ());
     }
 
     /// At shutdown: the effects drop with the app, and with them the
@@ -1147,8 +1337,138 @@ impl Chat {
         PREP_GEN.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// The boot's ask, one beat after the window settles, and the Start
-    /// button's: the GPUs first, then the prepare — the engine starts on
+    /// Where everything is: the environment, the search's finds, the defaults.
+    fn cfg(&self) -> EngineCfg {
+        EngineCfg::of(&self.model_dir, self.model_own, &self.engine_bin)
+    }
+
+    /// The boot's look, one beat after the window settles, and the Start
+    /// button's: is the model in place, and the engine? Then
+    /// `boot_checked` goes on, or asks.
+    pub fn boot_check(&mut self, cx: &Cx) {
+        let cfg = self.cfg();
+        cx.run(Effect::new("boot", move |h: Handle<Chat>| async move {
+            let ((model, engine, need, free), gpus) =
+                aio::rt().spawn_blocking(move || (in_place(&cfg), query_gpus())).await.unwrap_or_default();
+            _ = h.gpus_found(gpus);
+            _ = h.boot_checked(model, engine, need, free);
+        }));
+    }
+
+    /// What the look found. Everything in place (or a download the person
+    /// already allowed): the engine prepares itself, no pressing needed.
+    /// Else the window asks: search this computer, or download.
+    pub fn boot_checked(&mut self, cx: &Cx, has_model: bool, has_engine: bool, dl_need: u64, disk_free: u64) {
+        (self.has_model, self.has_engine, self.dl_need, self.disk_free) = (has_model, has_engine, dl_need, disk_free);
+        self.go(cx, SETUP_ASK);
+    }
+
+    /// Goes on when nothing is left to ask; else the window shows `ask`.
+    /// A model on its way (the download allowed) is as good as there; an
+    /// engine is not downloaded, so without one there is always a word.
+    fn go(&mut self, cx: &Cx, ask: &str) {
+        if (self.has_model || self.dl_allowed) && self.has_engine {
+            self.setup = String::new();
+            self.boot_prepare(cx);
+        } else {
+            self.setup = ask.into();
+        }
+    }
+
+    /// The person allowed the search: this computer is walked for FITQ
+    /// packs and the engine, by file name and size. Nothing leaves it.
+    pub fn search(&mut self, cx: &Cx) -> aio::Result {
+        aio::ensure!(self.setup != SETUP_SEARCHING, "already searching");
+        aio::ensure!(!self.preparing && self.engine != STARTING && self.engine != READY, "the engine is running");
+        self.setup = SETUP_SEARCHING.into();
+        self.search_at = String::new();
+        self.error = None;
+        let epoch = SEARCH_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+        cx.run(Effect::new("search", move |h: Handle<Chat>| async move {
+            let h_at = h.clone();
+            let found = aio::rt()
+                .spawn_blocking(move || {
+                    let said = std::cell::Cell::new(Instant::now());
+                    let remote = network_mounts(&std::fs::read_to_string("/proc/mounts").unwrap_or_default());
+                    scan(&scan_roots(), &remote, &|dir| {
+                        // Where it is, four times a second: the walk is seen moving.
+                        if said.get().elapsed() >= Duration::from_millis(250) {
+                            said.set(Instant::now());
+                            _ = h_at.search_tick(dir.display().to_string());
+                        }
+                        SEARCH_GEN.load(Ordering::Relaxed) == epoch
+                    })
+                })
+                .await
+                .unwrap_or_default();
+            if SEARCH_GEN.load(Ordering::Relaxed) == epoch {
+                _ = h.search_done(found.packs, found.engine.unwrap_or_default());
+            }
+        }));
+        Ok(())
+    }
+
+    /// The folder the search is in.
+    pub fn search_tick(&mut self, at: String) {
+        if self.setup == SETUP_SEARCHING {
+            self.search_at = at;
+        }
+    }
+
+    /// Stops the search: the window asks again.
+    pub fn cancel_search(&mut self, cx: &Cx) {
+        cx.abort("search");
+        SEARCH_GEN.fetch_add(1, Ordering::Relaxed);
+        if self.setup == SETUP_SEARCHING {
+            self.setup = SETUP_ASK.into();
+        }
+    }
+
+    /// The search's end. One pack found: it is used. Several: the person
+    /// picks. None: the download is offered. An engine found is kept.
+    pub fn search_done(&mut self, cx: &Cx, packs: Vec<Found>, engine: String) {
+        if self.setup != SETUP_SEARCHING {
+            return;
+        }
+        self.search_at = String::new();
+        if !self.has_engine && !engine.is_empty() {
+            self.engine_bin = engine;
+            self.has_engine = true;
+        }
+        self.found = packs;
+        if !self.has_model && self.found.len() == 1 {
+            self.take(0);
+        }
+        let ask = if !self.has_model && self.found.len() > 1 { SETUP_PICK } else { SETUP_MISSING };
+        self.go(cx, ask);
+    }
+
+    /// The pack at `i` of the finds becomes the model.
+    fn take(&mut self, i: usize) {
+        let pack = &self.found[i];
+        (self.model_dir, self.model_own, self.has_model) = (pack.dir.clone(), !pack.official, true);
+    }
+
+    /// The person picked one of the found packs.
+    pub fn use_pack(&mut self, cx: &Cx, dir: String) -> aio::Result {
+        let i = self.found.iter().position(|p| p.dir == dir);
+        aio::ensure!(i.is_some(), "no such pack");
+        self.take(i.unwrap_or_default());
+        self.go(cx, SETUP_MISSING);
+        Ok(())
+    }
+
+    /// The person allowed the download: it begins, and later launches go
+    /// on with it without asking.
+    pub fn allow_download(&mut self, cx: &Cx) -> aio::Result {
+        aio::ensure!(!self.preparing, "already preparing");
+        self.dl_allowed = true;
+        self.setup = String::new();
+        self.boot_prepare(cx);
+        Ok(())
+    }
+
+    /// The GPUs first, then the prepare — the engine starts on
     /// the card that is freest now, not the one that was at boot.
     pub fn boot_prepare(&mut self, cx: &Cx) {
         cx.run(Effect::new("gpus", move |h: Handle<Chat>| async move {
@@ -1233,15 +1553,8 @@ impl Chat {
         let gpu = self.gpu.clone();
         self.preparing = true;
         self.error = None;
+        let cfg = self.cfg();
         cx.run(Effect::new("prepare", move |h: Handle<Chat>| async move {
-            let cfg = EngineCfg::resolve();
-            if !std::path::Path::new(&cfg.bin).is_file() {
-                _ = h.prepare_failed(format!(
-                    "engine not found at {} — build it once (clone github.com/aktor-lab/Qwen4-TensorFold-FITQ, run ./scripts/install.sh), then point QWEN_FITQ_ENGINE_BIN at its tensorfold-native",
-                    cfg.bin
-                ));
-                return;
-            }
             // A beat for a cancelled downloader to let go of its file.
             aio::time::sleep(Duration::from_millis(120)).await;
             let (model_dir, draft_dir, own_pack) = (cfg.model.clone(), cfg.drafter.clone(), cfg.own_pack);
@@ -1283,6 +1596,12 @@ impl Chat {
             }
             _ = h.model_present();
             // ---- the engine, on the GPU the window picked ----
+            // Looked for after the model: a download runs while the
+            // engine is still being built.
+            if !std::path::Path::new(&cfg.bin).is_file() {
+                _ = h.engine_failed(engine_missing_text(&cfg.bin));
+                return;
+            }
             // The bar's clock: wall-clock ms now — an effect has no `Cx`,
             // and the cell wants a time that means the same everywhere.
             let now = std::time::SystemTime::now()
@@ -1312,6 +1631,12 @@ impl Chat {
             // else hybrid — the plans in order, each tried until one serves.
             let ram_gib = meminfo_gib(&meminfo, "MemTotal:").unwrap_or(u64::MAX);
             let list = aio::rt().spawn_blocking(query_gpus).await.unwrap_or_default();
+            if list.is_empty() {
+                _ = h.engine_failed(
+                    "No NVIDIA GPU was found (nvidia-smi lists none). This app needs an NVIDIA card with about 16 GB of memory or more, and its driver.".to_string(),
+                );
+                return;
+            }
             let plans = attempts(&list, &gpu, ram_gib);
             _ = h.gpus_found(list);
             // Hybrid reads the recipe's expert ranking from a file: the
@@ -1338,6 +1663,16 @@ impl Chat {
             // value the user set themselves wins. Hybrid always maps it.
             let low_ram = ram_gib < 48 && std::env::var_os("TF_FLASHNEXT_PLE_HOLD").is_none();
             let url = format!("{}/health", cfg.base());
+            // Another program on the port would answer the health probe in
+            // the engine's place: the window would say ready over a model
+            // still loading. Refused here, by name.
+            let (host, port) = (cfg.host.clone(), cfg.port);
+            if !aio::rt().spawn_blocking(move || port_free(&host, port)).await.unwrap_or(true) {
+                _ = h.engine_failed(format!(
+                    "port {port} is in use by another program — close it, or set QWEN_FITQ_PORT to a free port"
+                ));
+                return;
+            }
             for (n, (gpu, plan)) in plans.iter().enumerate() {
                 _ = h.engine_trying(plan.mode.to_string(), gpu.clone());
                 let starting = Arc::new(AtomicBool::new(true));
@@ -1667,8 +2002,9 @@ aio::client!(Chat, chat);
 
 /// The window, top to bottom as a Mac app lays it out: the toolbar (the
 /// app, the engine's life, its buttons), the settings bar (GPU, reasoning,
-/// answer budget), then one column — the speed, what the engine is doing,
-/// the conversation, the composer — and the status bar with the endpoint.
+/// answer budget), then two panes — the speed and what the engine is doing
+/// on the left, the conversation and the composer on the right — and the
+/// status bar with the endpoint.
 #[component]
 pub fn App() -> View {
     use_live();
@@ -1681,15 +2017,22 @@ pub fn App() -> View {
                 GpuPicker {}
                 ReasoningPicker {}
                 MaxTokensPicker {}
-                Usage {}
             }
-            div { class: "column",
-                SpeedBar {}
-                LoadBar {}
-                EngineLog {}
-                PrepareCard {}
-                Conversation {}
-                Composer {}
+            // Two panes: what the engine is doing and how fast it is on
+            // the left, the conversation on the right.
+            div { class: "body",
+                aside { class: "side", "aria-label": "Engine",
+                    SpeedBar {}
+                    Usage {}
+                    LoadBar {}
+                    PrepareCard {}
+                    EngineLog {}
+                }
+                div { class: "column",
+                    Setup {}
+                    Conversation {}
+                    Composer {}
+                }
             }
             ApiStrip {}
         }
@@ -1707,11 +2050,14 @@ fn Toolbar() -> View {
     let starting = memo(move || engine.with(|e| e == STARTING));
     let ready = memo(move || engine.with(|e| e == READY));
     let fetching = memo(move || dl.with(|d| d == DL_FETCHING || d == DL_VERIFYING));
-    let show_start =
-        memo(move || !starting.get() && !ready.get() && !fetching.get() && !preparing.with(|p| *p));
+    let setup = part(|c| &c.setup);
+    let show_start = memo(move || {
+        !starting.get() && !ready.get() && !fetching.get() && !preparing.with(|p| *p) && setup.with(|s| s.is_empty())
+    });
     // The official pack by its plain name; the user's own by its folder's.
-    let model = memo(|| {
-        let cfg = EngineCfg::resolve();
+    let (dir, own) = (part(|c| &c.model_dir), part(|c| &c.model_own));
+    let model = memo(move || {
+        let cfg = EngineCfg::of(&dir.get(), own.get(), "");
         if cfg.own_pack { format!("{} · your own pack", cfg.model_id) } else { "Qwen4 35B-A3B · FITQ 4.00 bpw · DFlash2".to_string() }
     });
     rsx! {
@@ -1723,7 +2069,7 @@ fn Toolbar() -> View {
             div { class: "toolbar-actions",
                 span { class: "engine-state {engine}", "data-t": "engine", "{engine}" }
                 Button { "data-t": "clear", variant: Variant::Ghost, size: Size::Sm,
-                    disabled: busy.get(), onclick: move |_| _ = act!(clear()), "New Chat" }
+                    title: "Clear the chat", disabled: busy.get(), onclick: move |_| _ = act!(clear()), "Clear" }
                 if fetching.get() {
                     Button { "data-t": "dl-cancel", variant: Variant::Ghost, size: Size::Sm,
                         onclick: move |_| _ = act!(cancel_download()), "Cancel" }
@@ -1738,7 +2084,7 @@ fn Toolbar() -> View {
                 }
                 if show_start.get() {
                     Button { "data-t": "start-engine", variant: Variant::Primary, size: Size::Sm,
-                        disabled: busy.get(), onclick: move |_| _ = act!(boot_prepare()), "Start" }
+                        disabled: busy.get(), onclick: move |_| _ = act!(boot_check()), "Start" }
                 }
             }
         }
@@ -1920,14 +2266,18 @@ fn SpeedBar() -> View {
     let avg = memo(move || speeds.with(|s| if s.is_empty() { 0 } else { s.iter().sum::<u64>() / s.len() as u64 }));
     let bars = memo(move || speeds.with(|s| chart_bars(s)));
     let count = memo(move || speeds.with(|s| s.len()));
-    // No reply yet, no speed: the card arrives with the first number.
+    // No reply yet: the pane keeps the number's place, with a dash.
+    let num = memo(move || if count.get() > 0 { last.get().to_string() } else { "–".to_string() });
     rsx! {
-        if count.get() > 0 {
-            section { class: "card speedbar", "data-t": "speedbar",
-                div { class: "speed-now",
-                    span { class: "speed-num", "data-t": "speed-num", "{last.get()}" }
-                    span { class: "speed-unit", "tok/s" }
-                }
+        section { class: "card speedbar", "data-t": "speedbar",
+            div { class: "speed-now",
+                span { class: "speed-num", "data-t": "speed-num", "{num.get()}" }
+                span { class: "speed-unit", "tok/s" }
+            }
+            if count.get() == 0 {
+                div { class: "speed-meta", "data-t": "speed-empty", "The speed of each reply shows here." }
+            }
+            if count.get() > 0 {
                 div { class: "speed-side",
                     div { class: "chart", "data-t": "chart",
                         for (i, (v, style)) in bars.get().into_iter().enumerate() {
@@ -1939,6 +2289,105 @@ fn SpeedBar() -> View {
                         } else {
                             "best {best.get()} · avg {avg.get()} · last {tokens.get()} tokens in {secs_text(ms.get())} · first token {secs_text(ttft.get())}"
                         } }
+                }
+            }
+        }
+    }
+}
+
+/// Room kept free beyond the download itself.
+const DISK_SPARE: u64 = 2 << 30;
+
+/// The first run: what is missing, and the two ways to get it — a search
+/// of this computer the person allows with a press, or the download.
+#[component]
+fn Setup() -> View {
+    let setup = part(|c| &c.setup);
+    let has_model = part(|c| &c.has_model);
+    let has_engine = part(|c| &c.has_engine);
+    let found = part(|c| &c.found);
+    let at = part(|c| &c.search_at);
+    let need = part(|c| &c.dl_need);
+    let free = part(|c| &c.disk_free);
+    let (dir, own, bin) = (part(|c| &c.model_dir), part(|c| &c.model_own), part(|c| &c.engine_bin));
+    let target = memo(move || EngineCfg::of(&dir.get(), own.get(), "").model);
+    let engine_at = memo(move || EngineCfg::of("", false, &bin.get()).bin);
+    let ask = memo(move || setup.with(|s| s == SETUP_ASK));
+    let searching = memo(move || setup.with(|s| s == SETUP_SEARCHING));
+    let pick = memo(move || setup.with(|s| s == SETUP_PICK));
+    let missing = memo(move || setup.with(|s| s == SETUP_MISSING));
+    let short = memo(move || free.get() < need.get() + DISK_SPARE);
+    // A folder the environment names is the person's own pack: never downloaded into.
+    let can_download = memo(move || !has_model.get() && need.get() > 0 && std::env::var_os("QWEN_FITQ_MODEL_DIR").is_none());
+    let wants = memo(move || match (has_model.get(), has_engine.get()) {
+        (false, false) => "It needs two things that are not here yet: the Qwen4 model (about 40 GB) and the engine that runs it.",
+        (false, true) => "It needs the Qwen4 model (about 40 GB), which is not in its folder yet.",
+        _ => "The model is here. The engine that runs it is not.",
+    });
+    rsx! {
+        if ask.get() {
+            section { class: "card setup", "data-t": "setup-ask",
+                h2 { "Welcome to Qwen FITQ" }
+                p { "{wants.get()}" }
+                p { class: "note", "Already on this computer? The search finds it. It looks at file names and sizes in your home folder, /opt and attached drives. Nothing leaves this computer." }
+                div { class: "setup-actions",
+                    Button { "data-t": "ask-search", variant: Variant::Primary, onclick: move |_| _ = act!(search()), "Search this computer" }
+                    if can_download.get() {
+                        Button { "data-t": "ask-download", variant: Variant::Ghost, disabled: short.get(),
+                            onclick: move |_| _ = act!(allow_download()), "Download {human_bytes(need.get())}" }
+                    }
+                }
+            }
+        }
+        if searching.get() {
+            section { class: "card setup", "data-t": "setup-searching",
+                Spinner { label: "Searching this computer…" }
+                span { class: "card-line path", "data-t": "search-at", "{at.get()}" }
+                div { class: "setup-actions",
+                    Button { "data-t": "search-cancel", variant: Variant::Ghost, onclick: move |_| _ = act!(cancel_search()), "Cancel" } }
+            }
+        }
+        if pick.get() {
+            section { class: "card setup", "data-t": "setup-pick",
+                h2 { "Found {found.with(|f| f.len())} models" }
+                p { "Pick the one to run." }
+                for f in found.get() {
+                    div { key: "{f.dir}", class: "found",
+                        div { class: "found-name",
+                            strong { "{folder_name(&f.dir)}" }
+                            span { class: "card-line path",
+                                if f.official { "Official pack · {human_bytes(f.bytes)} · {f.dir}" } else { "{human_bytes(f.bytes)} · {f.dir}" } }
+                        }
+                        Button { "data-t": "use-pack", variant: Variant::Primary, size: Size::Sm,
+                            onclick: move |_| _ = act!(use_pack(f.dir.clone())), "Use" }
+                    }
+                }
+            }
+        }
+        if missing.get() {
+            section { class: "card setup", "data-t": "setup-missing",
+                if !has_model.get() && !can_download.get() {
+                    h2 { "No model in that folder" }
+                    p { "QWEN_FITQ_MODEL_DIR names {target.get()}, and no FITQ pack is there. Convert one with model2fitq, or unset it for the official pack." }
+                }
+                if can_download.get() {
+                    h2 { "No model found on this computer" }
+                    p { "Download the official pack: {human_bytes(need.get())} into {target.get()}. {human_bytes(free.get())} are free there. A download that stops goes on where it was." }
+                    if short.get() {
+                        Alert { tone: Tone::Error, title: "Not enough disk space", "data-t": "disk-short",
+                            "Free some space, or set QWEN_FITQ_MODEL_DIR to a folder on a larger disk." }
+                    }
+                }
+                if !has_engine.get() {
+                    h2 { "The engine is not installed" }
+                    p { "data-t": "engine-missing", "{engine_missing_text(&engine_at.get())}" }
+                }
+                div { class: "setup-actions",
+                    if can_download.get() {
+                        Button { "data-t": "download", variant: Variant::Primary, disabled: short.get(),
+                            onclick: move |_| _ = act!(allow_download()), "Download {human_bytes(need.get())}" }
+                    }
+                    Button { "data-t": "search-again", variant: Variant::Ghost, onclick: move |_| _ = act!(search()), "Search again" }
                 }
             }
         }
@@ -1985,7 +2434,7 @@ fn PrepareCard() -> View {
             section { class: "card prepare paused", "data-t": "prepare-paused",
                 span { "Paused at {} — {}", human_bytes(got.get()), pct_text(pct.get()) }
                 Button { "data-t": "dl-resume", variant: Variant::Primary, size: Size::Sm,
-                    onclick: move |_| _ = act!(boot_prepare()), "Resume" } }
+                    onclick: move |_| _ = act!(boot_check()), "Resume" } }
         }
     }
 }
@@ -2006,11 +2455,12 @@ fn Conversation() -> View {
     let error = part(|c| &c.error);
     let engine = part(|c| &c.engine);
     let count = memo(move || messages.with(|m| m.len()));
+    let setup = part(|c| &c.setup);
     // The reply has not said a word yet: the dots hold its place.
     let waiting = memo(move || busy.get() && messages.with(|m| m.last().is_some_and(|x| x.text.is_empty() && x.thinking.is_empty())));
     rsx! {
         section { class: "chat", "data-t": "chat",
-            if count.get() == 0 {
+            if count.get() == 0 && setup.with(|s| s.is_empty()) {
                 div { class: "empty",
                     h2 { "Qwen FITQ" }
                     p { if engine.with(|e| e == READY) { "Ask anything. Your model, your GPU, nothing leaves this machine." }
@@ -2132,8 +2582,9 @@ fn Composer() -> View {
 #[component]
 fn ApiStrip() -> View {
     let engine = part(|c| &c.engine);
-    let url = memo(|| format!("{}/v1", EngineCfg::resolve().base()));
-    let model_id = memo(|| EngineCfg::resolve().model_id.clone());
+    let (dir, own) = (part(|c| &c.model_dir), part(|c| &c.model_own));
+    let url = memo(|| format!("{}/v1", EngineCfg::of("", false, "").base()));
+    let model_id = memo(move || EngineCfg::of(&dir.get(), own.get(), "").model_id);
     rsx! {
         if engine.with(|e| e == READY) {
             footer { class: "api", "data-t": "api",
@@ -2237,6 +2688,121 @@ mod tests {
         assert_eq!(*ticks.borrow(), [100]);
         assert!(verify_fresh(&fresh("00"), |_| {}).is_err());
         assert!(!path.exists(), "the bad file is gone");
+    }
+
+    /// The search finds packs and the engine by name and size: the official
+    /// pack first, a drafter and a half-finished download never, a link
+    /// not followed, a skipped folder not entered, and a cancel ends it.
+    #[test]
+    fn the_search_finds_packs_and_the_engine() {
+        use std::path::Path;
+        assert_eq!(found_pack(Path::new("/a"), 1 << 30, ""), None, "a drafter's size is no model");
+        assert_eq!(found_pack(Path::new("/a"), 20 << 30, PACK_SHA), None, "the official pack, half downloaded");
+        assert_eq!(
+            found_pack(Path::new("/a"), PACK_BYTES, PACK_SHA),
+            Some(Found { dir: "/a".into(), bytes: PACK_BYTES, official: true })
+        );
+        assert!(found_pack(Path::new("/b"), 38 << 30, "").is_some_and(|f| !f.official), "a pack of one's own");
+
+        // On disk: sparse files give the sizes without the bytes.
+        let root = std::env::temp_dir().join(format!("qwen-fitq-scan-{}", std::process::id()));
+        let sparse = |path: std::path::PathBuf, len: u64| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::File::create(path).unwrap().set_len(len).unwrap();
+        };
+        sparse(root.join("models/Swift-FITQ/model.fitq"), 38 << 30);
+        sparse(root.join("models/official/model.fitq"), PACK_BYTES);
+        sparse(root.join("models/drafter/drafter.fitq"), 400 << 20);
+        sparse(root.join("node_modules/x/model.fitq"), 38 << 30);
+        sparse(root.join("engine/bin/tensorfold-native"), 10);
+        std::os::unix::fs::symlink(root.join("models"), root.join("again")).unwrap();
+        sparse(root.join("nas/model.fitq"), 38 << 30);
+        let found = scan(std::slice::from_ref(&root), &[root.join("nas")], &|_| true);
+        let dirs: Vec<&str> = found.packs.iter().map(|p| p.dir.rsplit('/').next().unwrap()).collect();
+        assert_eq!(dirs, ["official", "Swift-FITQ"], "the official pack first; no drafter, link, skipped folder or network share");
+        assert!(found.packs[0].official && !found.packs[1].official);
+        assert_eq!(found.engine, Some(root.join("engine/bin/tensorfold-native").display().to_string()));
+        assert_eq!(scan(std::slice::from_ref(&root), &[], &|_| false), Scan::default(), "a cancel ends the walk");
+        let mounts = "/dev/nvme0n1p4 / ext4 rw 0 0\n//nas/share /mnt/my\\040nas cifs rw 0 0\nportal /run/user/1000/doc fuse.portal rw 0 0\n";
+        assert_eq!(network_mounts(mounts), [Path::new("/mnt/my nas"), Path::new("/run/user/1000/doc")]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The first run: with the model and the engine in place the engine
+    /// prepares itself; without, the window asks. One find is used, several
+    /// are picked from, none offers the download — and a yes to the
+    /// download is remembered.
+    #[test]
+    fn the_first_run_asks_searches_and_goes() {
+        let pack = |dir: &str, official| Found { dir: dir.into(), bytes: PACK_BYTES, official };
+        let mut t = TestCells::new();
+        let h = t.seeded::<Chat>(json!({}));
+        h.boot_checked(true, true, 0, 0).unwrap();
+        assert_eq!(h.state().setup, "", "all in place: nothing to ask");
+
+        let h = t.seeded::<Chat>(json!({}));
+        h.boot_checked(false, true, DL_TOTAL, 500 << 30).unwrap();
+        assert_eq!(h.state().setup, SETUP_ASK);
+        assert_eq!(h.state().dl_need, DL_TOTAL);
+        h.search_done(vec![pack("/x", true)], String::new()).unwrap();
+        assert_eq!(h.state().setup, SETUP_ASK, "no search runs: its end is ignored");
+
+        // One find: used at once.
+        h.search().unwrap();
+        assert_eq!(h.state().setup, SETUP_SEARCHING);
+        assert!(h.search().is_err(), "one search at a time");
+        h.search_tick("/home/me/models".into()).unwrap();
+        assert_eq!(h.state().search_at, "/home/me/models");
+        h.search_done(vec![pack("/data/own", false)], String::new()).unwrap();
+        let s = h.state();
+        assert_eq!((s.setup.as_str(), s.model_dir.as_str(), s.model_own, s.has_model), ("", "/data/own", true, true));
+
+        // Several: picked from. None: the download is offered, and remembered.
+        let h = t.seeded::<Chat>(json!({}));
+        h.boot_checked(false, true, DL_TOTAL, 500 << 30).unwrap();
+        h.search().unwrap();
+        h.cancel_search().unwrap();
+        assert_eq!(h.state().setup, SETUP_ASK, "a cancelled search asks again");
+        h.search().unwrap();
+        h.search_done(vec![pack("/a", true), pack("/b", false)], String::new()).unwrap();
+        assert_eq!(h.state().setup, SETUP_PICK);
+        assert!(h.use_pack("/nowhere".into()).is_err());
+        h.use_pack("/a".into()).unwrap();
+        assert_eq!((h.state().setup.as_str(), h.state().model_dir.as_str(), h.state().model_own), ("", "/a", false));
+
+        let h = t.seeded::<Chat>(json!({}));
+        h.boot_checked(false, true, DL_TOTAL, 500 << 30).unwrap();
+        h.search().unwrap();
+        h.search_done(vec![], String::new()).unwrap();
+        assert_eq!(h.state().setup, SETUP_MISSING);
+        h.allow_download().unwrap();
+        assert!(h.state().dl_allowed);
+        assert_eq!(h.state().setup, "");
+        h.boot_checked(false, true, DL_TOTAL, 500 << 30).unwrap();
+        assert_eq!(h.state().setup, "", "the download was allowed: the next launch goes on with it");
+
+        // No engine: a found one is kept; none found is said, never skipped.
+        let h = t.seeded::<Chat>(json!({}));
+        h.boot_checked(true, false, 0, 0).unwrap();
+        assert_eq!(h.state().setup, SETUP_ASK);
+        h.search().unwrap();
+        h.search_done(vec![], String::new()).unwrap();
+        assert_eq!(h.state().setup, SETUP_MISSING);
+        h.search().unwrap();
+        h.search_done(vec![], "/opt/tf/tensorfold-native".into()).unwrap();
+        assert_eq!((h.state().setup.as_str(), h.state().engine_bin.as_str()), ("", "/opt/tf/tensorfold-native"));
+    }
+
+    /// A port another program holds is not free; once let go, it is.
+    #[test]
+    fn a_held_port_is_not_free() {
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let asked = Instant::now();
+        assert!(!port_free("127.0.0.1", port));
+        assert!(asked.elapsed() >= Duration::from_secs(2), "it waited for a stopped engine to let go");
+        drop(held);
+        assert!(port_free("127.0.0.1", port));
     }
 
     /// Hybrid with a card that has since emptied: the faster mode is offered

@@ -4,7 +4,7 @@
 
 main.app {
   --ink: light-dark(#1d1d1f, #f5f5f7);
-  --ink-2: light-dark(rgba(60, 60, 67, 0.62), rgba(235, 235, 245, 0.62));
+  --ink-2: light-dark(rgba(60, 60, 67, 0.8), rgba(235, 235, 245, 0.62));
   --ink-3: light-dark(rgba(60, 60, 67, 0.36), rgba(235, 235, 245, 0.34));
   --bg: light-dark(#ffffff, #1c1c1e);
   --bar: light-dark(rgba(246, 246, 247, 0.86), rgba(40, 40, 42, 0.86));
@@ -245,11 +245,110 @@ div.seg button[aria-checked="true"] {
   box-shadow: 0 1px 2.5px rgba(0, 0, 0, 0.16), 0 0 0 0.5px rgba(0, 0, 0, 0.06);
 }
 
-/* ---- the column: speed, engine, conversation, composer ---- */
+/* ---- two panes: the engine on the left, the conversation on the right ---- */
+
+div.body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+aside.side {
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 0 0.85rem 0.85rem;
+  overflow-y: auto;
+  border-right: 1px solid var(--line);
+  background: var(--bar);
+}
+
+aside.side section.speedbar {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.6rem;
+}
+
+aside.side div.speed-meta { white-space: normal; }
+
+aside.side div.usage {
+  flex-wrap: wrap;
+  margin: 0.75rem 0 0;
+  padding: 0 0.15rem;
+}
+aside.side div.chart { height: 2.5rem; }
+
+/* A narrow window stacks them: the engine above, the talk below. */
+@media (max-width: 46rem) {
+  div.body { flex-direction: column; }
+  aside.side {
+    flex: none;
+    max-height: 40vh;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+}
+
+/* ---- the first run: what is missing, and the ways to get it ---- */
+
+section.card.setup {
+  gap: 0.6rem;
+  margin-top: 1.25rem;
+  padding: 1.25rem 1.4rem;
+}
+
+section.setup h2 {
+  margin: 0;
+  font-size: 1.125rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+section.setup p {
+  margin: 0;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+}
+
+section.setup p.note { color: var(--ink-2); }
+
+section.setup .path {
+  overflow: hidden;
+  font-family: var(--mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+div.setup-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.35rem;
+}
+
+div.found {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.5rem 0.65rem;
+  border-radius: 8px;
+  background: var(--fill);
+}
+
+div.found-name {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+/* ---- the column: conversation, composer ---- */
 
 div.column {
   display: flex;
-  flex: 1;
+  flex: 1 1 0;
   flex-direction: column;
   box-sizing: border-box;
   width: 100%;

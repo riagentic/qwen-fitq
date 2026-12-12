@@ -29,6 +29,19 @@ ax dev qwen-fitq       # or straight from source; a saved edit hot-patches in
 ax test qwen-fitq      # its tests
 ```
 
+## First run
+
+Start it, and it looks in its own folder for the model and the engine.
+
+- Both there: the engine starts by itself. Nothing to press.
+- Something missing: the window asks. **Search this computer** walks your home folder, `/opt` and
+  attached drives for a FITQ pack and the engine, by file name and size (network shares are left
+  alone; nothing leaves the machine). One pack found: it is used. Several: you pick.
+- No pack anywhere: **Download** fetches the official one (about 40 GB), shows how far it is, and
+  goes on where it stopped if interrupted. The window checks the disk has room first.
+
+The engine itself is built once from its recipe (the window says how); the search then finds it.
+
 ## Settings
 
 In the window: the GPU, the reasoning level (Off, Low, High, XHigh) and the answer's token budget.
