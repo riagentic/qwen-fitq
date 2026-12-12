@@ -517,15 +517,20 @@ div.msg.assistant .text blockquote {
 
 /* What the model thought before answering: dimmed above the answer,
    never in its place. */
-div.msg .thinking {
+div.msg details.thinking {
   padding: 0.1rem 0 0.1rem 0.75rem;
+  border: 0;
   border-left: 2px solid var(--fill-2);
+  border-radius: 0;
+  background: none;
   color: var(--ink-2);
   font-size: 0.8125rem;
 }
 
-div.msg .think-tag {
-  display: block;
+div.msg details.thinking > summary.think-tag {
+  padding: 0;
+  cursor: pointer;
+  width: fit-content;
   margin-bottom: 0.15rem;
   color: var(--ink-2);
   font-size: 0.6875rem;
@@ -536,6 +541,27 @@ div.msg .think-body {
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+/* Under an answer: what it cost, and a way to take it along. */
+div.msg-foot {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin-top: 0.35rem;
+  color: var(--ink-2);
+  font-size: 0.6875rem;
+  font-variant-numeric: tabular-nums;
+}
+
+div.msg-foot button.copy {
+  padding: 0.1rem 0.45rem;
+  border-radius: 0.35rem;
+  color: var(--ink-2);
+  font-size: inherit;
+  cursor: pointer;
+}
+
+div.msg-foot button.copy:hover { background: var(--fill); color: var(--ink); }
 
 /* The reply has not said a word yet: three dots hold its place. */
 div.typing {

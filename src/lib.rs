@@ -28,6 +28,14 @@ pub struct Message {
     /// `#[serde(default)]`: a talk saved before the picker loads as is.
     #[serde(default)]
     pub thinking: String,
+    /// What a finished reply cost: its tokens, its wall time in ms and its
+    /// tokens per second. Zero on a question, and on a reply that was cut.
+    #[serde(default)]
+    pub tokens: u64,
+    #[serde(default)]
+    pub ms: u64,
+    #[serde(default)]
+    pub tps: u64,
 }
 
 impl Message {
@@ -174,6 +182,8 @@ pub struct Chat {
     pub dl_got: u64,
     /// The download's recent rate, bytes per second.
     pub dl_rate: f64,
+    /// How far the hash pass has read, 0..=100.
+    pub verify_pct: u8,
     /// Every plan file is in place: the engine may start.
     pub model_ready: bool,
     /// The prepare flow (download, then engine) is running.
@@ -231,6 +241,26 @@ struct EngineCfg {
     host: String,
     port: u16,
     model_id: String,
+    /// The model folder is the user's own (QWEN_FITQ_MODEL_DIR): a pack
+    /// they converted, not the official one. Its files are theirs — never
+    /// downloaded, never measured against the official sizes.
+    own_pack: bool,
+}
+
+/// The pack's weights in a model folder: `model.fitq`, else the one
+/// `.fitq` a converter named after its publisher.
+fn pack_file(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let named = dir.join("model.fitq");
+    if named.is_file() {
+        return Some(named);
+    }
+    std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "fitq"))
+}
+
+/// The name a model folder is served under: the engine's own rule, the
+/// folder's name.
+fn folder_name(dir: &str) -> String {
+    std::path::Path::new(dir).file_name().map_or_else(|| dir.to_string(), |n| n.to_string_lossy().into_owned())
 }
 
 impl EngineCfg {
@@ -247,15 +277,17 @@ impl EngineCfg {
         let shared = std::path::Path::new("/opt/models/fitq");
         let home = if shared.is_dir() { shared.to_path_buf() } else { aio::paths::xdg_data_home().join("fitq") };
         let pack = |name: &str| home.join(name).display().to_string();
+        let own = std::env::var("QWEN_FITQ_MODEL_DIR").ok();
+        let model = own.clone().unwrap_or_else(|| pack("Qwen4-35B-A3B-FITQ-4.00bpw"));
         Self {
             bin,
-            model: std::env::var("QWEN_FITQ_MODEL_DIR").unwrap_or_else(|_| pack("Qwen4-35B-A3B-FITQ-4.00bpw")),
             drafter: std::env::var("QWEN_FITQ_DRAFTER_DIR")
                 .unwrap_or_else(|_| pack("Qwen4-35B-A3B-DFlash2-FITQ-6.00bpw")),
             host: std::env::var("QWEN_FITQ_HOST").unwrap_or_else(|_| "127.0.0.1".into()),
             port: std::env::var("QWEN_FITQ_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8000),
-            model_id: std::env::var("QWEN_FITQ_MODEL_ID")
-                .unwrap_or_else(|_| "Qwen4-35B-A3B-FITQ-4.00bpw".into()),
+            model_id: std::env::var("QWEN_FITQ_MODEL_ID").unwrap_or_else(|_| folder_name(&model)),
+            own_pack: own.is_some(),
+            model,
         }
     }
 
@@ -479,6 +511,14 @@ fn attempts(gpus: &[Gpu], picked: &str, ram_gib: u64) -> Vec<(String, Plan)> {
         return vec![(picked.to_string(), Plan { mode: GPU_ONLY, lines: 0 })];
     }
     tries
+}
+
+/// The card with room for the whole model while the engine runs hybrid:
+/// the fastest mode is one restart away. The freest such card; none while
+/// the engine is already GPU-only, or no card has the room.
+fn faster_card(mode: &str, gpus: &[Gpu]) -> Option<u32> {
+    let free = |g: &&Gpu| g.total_mib.saturating_sub(g.used_mib);
+    gpus.iter().filter(|g| mode == HYBRID && free(g) >= GPU_ONLY_FREE_MIB).max_by_key(free).map(|g| g.index)
 }
 
 /// The engine's GPU memory in MiB, from nvidia-smi's per-process CSV
@@ -859,6 +899,7 @@ fn fetch_one(
 fn run_plan(
     model_dir: &str,
     draft_dir: &str,
+    own_pack: bool,
     epoch: u64,
     h: &aio::Handle<Chat>,
 ) -> Result<PlanDone, String> {
@@ -870,7 +911,12 @@ fn run_plan(
     let mut done_bytes = 0u64;
     let mut fresh: Vec<Fresh> = vec![];
     let mut fetching = false;
-    for a in plan().iter() {
+    // The user's own pack is taken as it stands: it must be there, and
+    // only the drafter is the plan's to fetch.
+    if own_pack && pack_file(std::path::Path::new(model_dir)).is_none() {
+        return Err(format!("no .fitq pack in {model_dir} (QWEN_FITQ_MODEL_DIR): convert one with model2fitq, or unset it for the official pack"));
+    }
+    for a in plan().iter().filter(|a| !(own_pack && a.pack)) {
         if PREP_GEN.load(Ordering::Relaxed) != epoch {
             return Ok(PlanDone::Cancelled);
         }
@@ -925,12 +971,28 @@ fn run_plan(
 
 /// Hashes what this run downloaded, as it reads it back. A mismatch
 /// removes the file: the retry downloads it again from nothing.
-fn verify_fresh(fresh: &[Fresh]) -> Result<(), String> {
+fn verify_fresh(fresh: &[Fresh], tick: impl Fn(u8)) -> Result<(), String> {
+    use std::io::Write;
+    let total: u64 = fresh.iter().map(|(_, path, _)| std::fs::metadata(path).map_or(0, |m| m.len())).sum();
+    let (mut read, mut shown) = (0u64, 0u8);
+    let mut buf = vec![0u8; 1 << 20];
     for (name, path, sha) in fresh {
-        let file = std::fs::File::open(path).map_err(|e| format!("{name}: {e}"))?;
-        let mut reader = std::io::BufReader::with_capacity(1 << 20, file);
+        let mut file = std::fs::File::open(path).map_err(|e| format!("{name}: {e}"))?;
         let mut hasher = aio::sha256::Sha256::new();
-        std::io::copy(&mut reader, &mut hasher).map_err(|e| format!("{name}: {e}"))?;
+        loop {
+            let n = file.read(&mut buf).map_err(|e| format!("{name}: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            hasher.write_all(&buf[..n]).map_err(|e| format!("{name}: {e}"))?;
+            read += n as u64;
+            // The bar moves a percent at a time: a hundred ticks, not forty thousand.
+            let pct = (read * 100 / total.max(1)).min(100) as u8;
+            if pct != shown {
+                shown = pct;
+                tick(pct);
+            }
+        }
         let got = aio::sha256::hex(&hasher.finalize());
         if got != *sha {
             let _ = std::fs::remove_file(path);
@@ -1009,7 +1071,12 @@ impl Chat {
         self.busy = false;
         self.last_tokens = tokens;
         self.last_ms = cx.now().saturating_sub(self.sent_at).max(1) as u64;
-        push_speed(&mut self.speeds, speed(tokens, self.last_ms, self.last_ttft_ms));
+        let tps = speed(tokens, self.last_ms, self.last_ttft_ms);
+        push_speed(&mut self.speeds, tps);
+        // The reply keeps its own numbers: each answer says what it cost.
+        if let Some(last) = self.messages.last_mut().filter(|m| m.role == "assistant") {
+            (last.tokens, last.ms, last.tps) = (tokens, self.last_ms, tps);
+        }
     }
 
     /// The stream broke: what the window shows, the partial reply stays.
@@ -1177,10 +1244,10 @@ impl Chat {
             }
             // A beat for a cancelled downloader to let go of its file.
             aio::time::sleep(Duration::from_millis(120)).await;
-            let (model_dir, draft_dir) = (cfg.model.clone(), cfg.drafter.clone());
+            let (model_dir, draft_dir, own_pack) = (cfg.model.clone(), cfg.drafter.clone(), cfg.own_pack);
             let h_dl = h.clone();
             let planned =
-                aio::rt().spawn_blocking(move || run_plan(&model_dir, &draft_dir, epoch, &h_dl)).await;
+                aio::rt().spawn_blocking(move || run_plan(&model_dir, &draft_dir, own_pack, epoch, &h_dl)).await;
             let fresh = match planned {
                 Ok(Ok(PlanDone::Complete(f))) => f,
                 Ok(Ok(PlanDone::Cancelled)) => {
@@ -1199,7 +1266,9 @@ impl Chat {
             if !fresh.is_empty() {
                 let names = fresh.iter().map(|(n, _, _)| n.clone()).collect::<Vec<_>>().join(", ");
                 _ = h.prepare_verifying(names);
-                let hashed = aio::rt().spawn_blocking(move || verify_fresh(&fresh)).await;
+                let h_v = h.clone();
+                let hashed =
+                    aio::rt().spawn_blocking(move || verify_fresh(&fresh, |pct| _ = h_v.verify_tick(pct))).await;
                 match hashed {
                     Ok(Ok(())) => {}
                     Ok(Err(msg)) => {
@@ -1223,17 +1292,17 @@ impl Chat {
             // The model file into the page cache first, when the machine
             // has the RAM to hold it beside the engine: the load that
             // follows reads memory, not disk.
-            let weights = std::path::Path::new(&cfg.model).join("model.fitq");
-            let sized = weights.clone();
-            let (meminfo, file_gib) = aio::rt()
+            let folder = std::path::PathBuf::from(&cfg.model);
+            let (meminfo, weights) = aio::rt()
                 .spawn_blocking(move || {
                     (
                         std::fs::read_to_string("/proc/meminfo").unwrap_or_default(),
-                        std::fs::metadata(&sized).map_or(0, |m| m.len() >> 30),
+                        pack_file(&folder).and_then(|p| Some((std::fs::metadata(&p).ok()?.len() >> 30, p))),
                     )
                 })
                 .await
                 .unwrap_or_default();
+            let (file_gib, weights) = weights.unwrap_or_default();
             if meminfo_gib(&meminfo, "MemAvailable:").is_some_and(|free| free >= file_gib + WARM_SPARE_GIB) {
                 let h_warm = h.clone();
                 _ = aio::rt().spawn_blocking(move || warm_file(&weights, epoch, &h_warm)).await;
@@ -1392,6 +1461,11 @@ impl Chat {
                             if let Ok(Some((vram, ram))) = aio::rt().spawn_blocking(move || engine_usage(pid)).await {
                                 _ = h.engine_usage(vram, ram);
                             }
+                            // The cards too: the picker's free memory stays
+                            // true, and a card that empties is noticed.
+                            if let Ok(list) = aio::rt().spawn_blocking(query_gpus).await {
+                                _ = h.gpus_found(list);
+                            }
                             continue;
                         }
                     }
@@ -1411,6 +1485,17 @@ impl Chat {
         if self.dl == DL_FETCHING || self.dl == DL_VERIFYING {
             self.dl = DL_PAUSED.into();
         }
+    }
+
+    /// The hybrid engine restarts where the whole model fits: stopped, then
+    /// started on the card that is freest now.
+    pub fn switch_faster(&mut self, cx: &Cx) -> aio::Result {
+        aio::ensure!(!self.busy, "wait for the reply, or stop it");
+        aio::ensure!(faster_card(&self.mode, &self.gpus).is_some(), "no card has room for the whole model");
+        self.stop_engine(cx);
+        self.gpu_picked = false;
+        self.boot_prepare(cx);
+        Ok(())
     }
 
     /// Stops the engine: the prepare effect's drop kills its whole tree.
@@ -1450,6 +1535,14 @@ impl Chat {
         self.dl = DL_VERIFYING.into();
         self.dl_item = item;
         self.dl_rate = 0.0;
+        self.verify_pct = 0;
+    }
+
+    /// The hash pass read this far.
+    pub fn verify_tick(&mut self, pct: u8) {
+        if self.dl == DL_VERIFYING {
+            self.verify_pct = pct.min(100);
+        }
     }
 
     /// The user cut the download: it waits for Resume.
@@ -1616,11 +1709,16 @@ fn Toolbar() -> View {
     let fetching = memo(move || dl.with(|d| d == DL_FETCHING || d == DL_VERIFYING));
     let show_start =
         memo(move || !starting.get() && !ready.get() && !fetching.get() && !preparing.with(|p| *p));
+    // The official pack by its plain name; the user's own by its folder's.
+    let model = memo(|| {
+        let cfg = EngineCfg::resolve();
+        if cfg.own_pack { format!("{} · your own pack", cfg.model_id) } else { "Qwen4 35B-A3B · FITQ 4.00 bpw · DFlash2".to_string() }
+    });
     rsx! {
         header { class: "toolbar",
             div { class: "title",
                 h1 { "Qwen FITQ" }
-                span { class: "model-note", "Qwen4 35B-A3B · FITQ 4.00 bpw · DFlash2" }
+                span { class: "model-note", "data-t": "model-note", "{model.get()}" }
             }
             div { class: "toolbar-actions",
                 span { class: "engine-state {engine}", "data-t": "engine", "{engine}" }
@@ -1661,9 +1759,20 @@ fn Usage() -> View {
     let vram = part(|c| &c.vram_mib);
     let ram = part(|c| &c.ram_mib);
     let hybrid = memo(move || mode.with(|m| m == HYBRID));
+    let gpus = part(|c| &c.gpus);
+    let engine = part(|c| &c.engine);
+    let busy = part(|c| &c.busy);
+    let faster = memo(move || {
+        if engine.with(|e| e == READY) { mode.with(|m| gpus.with(|g| faster_card(m, g))) } else { None }
+    });
     rsx! {
         if !mode.with(|m| m.is_empty()) {
             div { class: "usage", "data-t": "usage",
+                if let Some(card) = faster.get() {
+                    Button { "data-t": "switch-faster", variant: Variant::Ghost, size: Size::Sm, disabled: busy.get(),
+                        title: "GPU {card} now has room for the whole model. Restarts the engine there: the fastest mode.",
+                        onclick: move |_| _ = act!(switch_faster()), "Switch to GPU-only on GPU {card}" }
+                }
                 span { class: if hybrid.get() { "mode hybrid" } else { "mode" }, "data-t": "mode",
                     title: if hybrid.get() { "Hybrid: the card holds the experts used most, host memory the rest. Slower than GPU-only." }
                         else { "GPU-only: the whole model is on the card. The fastest mode." },
@@ -1843,6 +1952,7 @@ fn PrepareCard() -> View {
     let got = part(|c| &c.dl_got);
     let rate = part(|c| &c.dl_rate);
     let preparing = part(|c| &c.preparing);
+    let verified = part(|c| &c.verify_pct);
     let pct = memo(move || ((got.get() as f64) / (DL_TOTAL as f64) * 100.0).clamp(0.0, 100.0));
     let line = memo(move || progress_line(got.get(), rate.get()));
     // Each branch condition is a memo read inside its `if` hole, so the
@@ -1869,7 +1979,7 @@ fn PrepareCard() -> View {
                 div { class: "card-head",
                     strong { "Verifying {item.get()}" }
                     span { class: "card-line", "SHA-256 check" } }
-                Progress { value: None, max: 100.0, show_value: false } }
+                Progress { value: Some(verified.get() as f64), max: 100.0, show_value: true } }
         }
         if paused.get() {
             section { class: "card prepare paused", "data-t": "prepare-paused",
@@ -1936,17 +2046,33 @@ fn Conversation() -> View {
 #[component]
 fn Bubble(m: Message) -> View {
     let user = m.role == "user";
+    // The thought is open while it is all there is, and folds away once
+    // the answer begins: one press brings it back.
+    let thought = !m.text.is_empty();
+    let copied = signal(|| false);
+    let answer = m.text.clone();
     rsx! {
         div { class: if user { "msg user" } else { "msg assistant" },
             if !m.thinking.is_empty() {
-                div { class: "thinking", "data-t": "thinking",
-                    span { class: "think-tag", "Thinking" }
+                details { class: "thinking", "data-t": "thinking", open: !thought,
+                    summary { class: "think-tag", if thought { "Thought" } else { "Thinking…" } }
                     div { class: "think-body", "{m.thinking}" } }
             }
             if user {
                 div { class: "text", "{m.text}" }
             } else if !m.text.is_empty() {
                 Markdown { class: "text", source: m.text.clone() }
+                div { class: "msg-foot",
+                    if m.tps > 0 {
+                        span { "data-t": "msg-stats", "{m.tps} tok/s · {m.tokens} tokens · {secs_text(m.ms)}" }
+                    }
+                    button { class: "aio-plain copy", r#type: "button", "data-t": "copy", title: "Copy the answer",
+                        onclick: move |_| {
+                            _ = eval(&format!("navigator.clipboard.writeText({})", aio::serde_json::json!(answer)));
+                            copied.set(true);
+                        },
+                        if copied.get() { "Copied" } else { "Copy" } }
+                }
             }
         }
     }
@@ -2068,6 +2194,7 @@ mod tests {
             host: "127.0.0.1".into(),
             port: 8000,
             model_id: "Qwen4-35B-A3B-FITQ-4.00bpw".into(),
+            own_pack: false,
         };
         let history = vec![Message::user("hi".into())];
         let off = chat_request(&cfg, &history, "off", 4096);
@@ -2095,6 +2222,33 @@ mod tests {
         assert_eq!(speed(300, 2000, 0), 150);
         assert_eq!(speed(2, 1050, 1000), 1, "too short to time apart: the whole wall");
         assert_eq!(speed(0, 0, 0), 0);
+    }
+
+    /// The hash pass proves a file and says how far it read; a wrong hash
+    /// removes the file.
+    #[test]
+    fn the_hash_pass_ticks_and_removes_a_bad_file() {
+        let path = std::env::temp_dir().join(format!("qwen-fitq-verify-{}", std::process::id()));
+        std::fs::write(&path, b"abc").unwrap();
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let ticks = std::cell::RefCell::new(vec![]);
+        let fresh = |sha: &str| vec![("f".to_string(), path.clone(), sha.to_string())];
+        assert_eq!(verify_fresh(&fresh(abc), |p| ticks.borrow_mut().push(p)), Ok(()));
+        assert_eq!(*ticks.borrow(), [100]);
+        assert!(verify_fresh(&fresh("00"), |_| {}).is_err());
+        assert!(!path.exists(), "the bad file is gone");
+    }
+
+    /// Hybrid with a card that has since emptied: the faster mode is offered
+    /// there. Never while GPU-only, never with no room.
+    #[test]
+    fn the_faster_card_is_offered_to_a_hybrid_engine() {
+        let gpu = |index, used_mib| Gpu { index, name: "x".into(), total_mib: 24_467, used_mib };
+        let cards = [gpu(0, 19_000), gpu(1, 400)];
+        assert_eq!(faster_card(HYBRID, &cards), Some(1));
+        assert_eq!(faster_card(GPU_ONLY, &cards), None);
+        assert_eq!(faster_card(HYBRID, &[gpu(0, 19_000), gpu(1, 16_500)]), None);
+        assert_eq!(faster_card("", &cards), None, "no engine, no offer");
     }
 
     /// The plans, best first: all on the card when it has the room, then
@@ -2144,6 +2298,23 @@ mod tests {
         assert_eq!(meminfo_gib(info, "MemTotal:"), Some(31));
         assert_eq!(meminfo_gib(info, "MemAvailable:"), Some(157));
         assert_eq!(meminfo_gib("nothing here", "MemTotal:"), None);
+    }
+
+    /// A model folder's pack: `model.fitq` first, else the one `.fitq` a
+    /// converter named itself; none in a folder without one. And a folder
+    /// is served under its own name.
+    #[test]
+    fn the_pack_is_found_in_its_folder() {
+        let dir = std::env::temp_dir().join(format!("qwen-fitq-pack-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(pack_file(&dir), None, "an empty folder holds no pack");
+        std::fs::write(dir.join("config.json"), "{}").unwrap();
+        std::fs::write(dir.join("Swift-FITQ-4.00bpw-me.fitq"), "x").unwrap();
+        assert_eq!(pack_file(&dir), Some(dir.join("Swift-FITQ-4.00bpw-me.fitq")));
+        std::fs::write(dir.join("model.fitq"), "x").unwrap();
+        assert_eq!(pack_file(&dir), Some(dir.join("model.fitq")), "model.fitq wins");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(folder_name("/opt/models/fitq/Swift-Qwen4-35B-A3B-FITQ-4.00bpw"), "Swift-Qwen4-35B-A3B-FITQ-4.00bpw");
     }
 
     /// The health probe reads both shapes the server answers with.
@@ -2352,6 +2523,9 @@ mod tests {
         assert!(h.state().last_ms >= 1);
         assert_eq!(h.state().speeds.len(), 1, "the reply joined the chart");
         assert!(h.state().speeds[0] > 0);
+        let reply = h.state().messages[1].clone();
+        assert_eq!((reply.tokens, reply.tps), (30, h.state().speeds[0]), "the reply keeps its own cost");
+        assert_eq!(h.state().messages[0].tps, 0, "a question costs nothing");
 
         let epoch = STREAM_GEN.load(Ordering::Relaxed);
         h.type_draft("again".into()).unwrap();
@@ -2461,8 +2635,12 @@ mod tests {
         assert_eq!(h.state().dl_item, "model.fitq");
         assert_eq!(h.state().dl_got, 1000);
         assert!(h.start_prepare().is_err(), "already preparing");
+        h.verify_tick(40).unwrap();
+        assert_eq!(h.state().verify_pct, 0, "no hash pass yet: the tick is ignored");
         h.prepare_verifying("model.fitq".into()).unwrap();
         assert_eq!(h.state().dl, DL_VERIFYING);
+        h.verify_tick(40).unwrap();
+        assert_eq!(h.state().verify_pct, 40);
         h.prepare_paused().unwrap();
         assert_eq!(h.state().dl, DL_PAUSED, "a cut run waits for Resume");
         h.model_present().unwrap();

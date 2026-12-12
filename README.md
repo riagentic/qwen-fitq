@@ -39,11 +39,11 @@ By environment variable, all optional:
 | Variable | Default | Is |
 |---|---|---|
 | `QWEN_FITQ_ENGINE_BIN` | the recipe checkout under `~/` | the `tensorfold-native` binary |
-| `QWEN_FITQ_MODEL_DIR` | `/opt/models/fitq/<pack>` if `/opt/models/fitq` exists, else `~/.local/share/fitq/<pack>` | the model pack's folder |
+| `QWEN_FITQ_MODEL_DIR` | `/opt/models/fitq/<pack>` if `/opt/models/fitq` exists, else `~/.local/share/fitq/<pack>` | the model pack's folder. Set it to serve **your own pack** (one `model2fitq` made): it is used as it stands, never downloaded or checked against the official one |
 | `QWEN_FITQ_DRAFTER_DIR` | beside the model pack | the drafter pack's folder |
 | `QWEN_FITQ_PORT` | `8000` | the API's port |
 | `QWEN_FITQ_HOST` | `127.0.0.1` | the address the engine binds |
-| `QWEN_FITQ_MODEL_ID` | `Qwen4-35B-A3B-FITQ-4.00bpw` | the model name the API answers to |
+| `QWEN_FITQ_MODEL_ID` | the model folder's name | the model name the API answers to |
 
 ## Code
 
