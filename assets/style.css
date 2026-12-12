@@ -201,6 +201,28 @@ label.tokens-pick input {
   font-variant-numeric: tabular-nums;
 }
 
+/* Where the model lives: the mode, and what the engine holds of each memory. */
+div.usage {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin-left: auto;
+  color: var(--ink-2);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+div.usage span.mode {
+  padding: 0.1rem 0.5rem;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--green) 20%, transparent);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+div.usage span.mode.hybrid { background: color-mix(in srgb, var(--yellow) 26%, transparent); }
+
 /* The segmented control: the picked segment is a raised key. */
 div.seg {
   display: inline-flex;

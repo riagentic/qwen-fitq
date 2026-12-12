@@ -210,6 +210,14 @@ pub struct Chat {
     /// Wall-clock ms when the load began: the bar's clock counts from it.
     #[default(0)]
     pub load_started: i64,
+    /// How the running engine holds the model: GPU_ONLY (all on the card,
+    /// the fastest) or HYBRID (the rarely used experts in host memory, for
+    /// a card with less room). Empty while no engine runs.
+    pub mode: String,
+    /// What the engine holds right now, in MiB: read every few seconds
+    /// while it runs, so the window shows where the model lives.
+    pub vram_mib: u64,
+    pub ram_mib: u64,
 }
 
 /// Where the engine and the model live: every piece overridable with an
@@ -399,11 +407,101 @@ fn health_ok(body: &str) -> bool {
     }
 }
 
-/// One of /proc/meminfo's sizes in GiB: "MemTotal:  32614532 kB" under
-/// the key "MemTotal:".
+/// One of /proc's sizes in kB: "MemTotal:  32614532 kB" under the key
+/// "MemTotal:" — /proc/meminfo and /proc/<pid>/status write them alike.
+fn proc_kb(text: &str, key: &str) -> Option<u64> {
+    text.lines().find_map(|l| l.strip_prefix(key))?.split_whitespace().next()?.parse().ok()
+}
+
 fn meminfo_gib(meminfo: &str, key: &str) -> Option<u64> {
-    let kb: u64 = meminfo.lines().find_map(|l| l.strip_prefix(key))?.split_whitespace().next()?.parse().ok()?;
-    Some(kb / (1024 * 1024))
+    proc_kb(meminfo, key).map(|kb| kb / (1024 * 1024))
+}
+
+/// How the engine holds the model, as words the window shows.
+const GPU_ONLY: &str = "gpu-only";
+const HYBRID: &str = "hybrid";
+
+/// The recipe's ranking of the model's experts, most used first: hybrid
+/// keeps the top of it on the card. Apache-2.0, from Qwen4-TensorFold-FITQ's
+/// configs/profiles.
+const EXPERT_PROFILE: &[u8] = include_bytes!("../assets/qwen4exp-40x256.prof");
+
+/// Free GPU memory from which all-on-the-card is worth a try. Measured on
+/// a 24 GB Blackwell card: 20.5 GiB free had no room, 23.9 GiB had.
+const GPU_ONLY_FREE_MIB: u64 = 21_500;
+
+/// Hybrid pins ~14.5 GiB of the model in host memory: the recipe asks for
+/// a 32 GB machine.
+const HYBRID_RAM_GIB: u64 = 30;
+
+/// Free GPU memory under which not even hybrid starts: the engine keeps
+/// 11.8 GiB of weights on the card whatever the plan, beside its reserve.
+const HYBRID_FREE_MIB: u64 = 13_000;
+
+/// One way to start the engine: its mode, and how many expert lines of
+/// 256 stay on the card (0: all of the model does).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Plan {
+    mode: &'static str,
+    lines: u32,
+}
+
+/// The ways to start the engine, best first: all on the card when it has
+/// the room — the fastest — then hybrid, holding less on the card at each
+/// step (128 lines is the recipe's 4.00 bpw preset). A plan the card has
+/// no room for ends in seconds, and the next is tried. With nothing that
+/// should fit, there is no plan.
+fn plans(free_mib: u64, ram_gib: u64) -> Vec<Plan> {
+    let mut plans = vec![];
+    if free_mib >= GPU_ONLY_FREE_MIB {
+        plans.push(Plan { mode: GPU_ONLY, lines: 0 });
+    }
+    if free_mib >= HYBRID_FREE_MIB && ram_gib >= HYBRID_RAM_GIB {
+        plans.extend([128, 96, 64].map(|lines| Plan { mode: HYBRID, lines }));
+    }
+    plans
+}
+
+/// Every try, in order: the picked card's plans first, then the other
+/// cards', freest first — a pick whose card another program has since
+/// filled does not strand the app while the card beside it has room. With
+/// no plan anywhere (or no GPU list at all), the picked card still gets
+/// its one try: the engine says why not.
+fn attempts(gpus: &[Gpu], picked: &str, ram_gib: u64) -> Vec<(String, Plan)> {
+    let free = |g: &Gpu| g.total_mib.saturating_sub(g.used_mib);
+    let mut cards: Vec<&Gpu> = gpus.iter().collect();
+    cards.sort_by_key(|g| (g.index.to_string() != picked, std::cmp::Reverse(free(g))));
+    let tries: Vec<(String, Plan)> = cards
+        .iter()
+        .flat_map(|g| plans(free(g), ram_gib).into_iter().map(|p| (g.index.to_string(), p)))
+        .collect();
+    if tries.is_empty() {
+        return vec![(picked.to_string(), Plan { mode: GPU_ONLY, lines: 0 })];
+    }
+    tries
+}
+
+/// The engine's GPU memory in MiB, from nvidia-smi's per-process CSV
+/// ("3968054, 15696"): the line of its pid.
+fn parse_app_vram(out: &str, pid: u32) -> Option<u64> {
+    out.lines().find_map(|line| {
+        let (p, mib) = line.split_once(',')?;
+        (p.trim().parse::<u32>().ok()? == pid).then(|| mib.trim().parse().ok())?
+    })
+}
+
+/// What the engine holds right now: (GPU memory, RAM) in MiB. `None` once
+/// its process is gone. Blocking.
+fn engine_usage(pid: u32) -> Option<(u64, u64)> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let ram = proc_kb(&status, "VmRSS:")? / 1024;
+    let vram = std::process::Command::new("nvidia-smi")
+        .args(["--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"])
+        .output()
+        .ok()
+        .and_then(|o| parse_app_vram(&String::from_utf8_lossy(&o.stdout), pid))
+        .unwrap_or(0);
+    Some((vram, ram))
 }
 
 /// RAM that must stay free beyond the model file for the read-ahead to
@@ -458,21 +556,22 @@ fn warm_file(path: &std::path::Path, epoch: u64, h: &aio::Handle<Chat>) {
     });
 }
 
+/// The engine's two ways of saying the card has no room: for a stream
+/// ("fits no stream"), or for the weights themselves ("do not fit").
+fn no_room_line(line: &str) -> bool {
+    line.contains("fits no stream") || (line.contains("do not fit") && line.contains("memory budget"))
+}
+
 /// Why the engine left without serving, in the window's words, when its
-/// log says the card has no room: which card, how much it has free, and
-/// what the other cards hold — the answer is on the screen, not in a log.
-fn no_room_text(gpus: &[Gpu], picked: &str) -> String {
-    let gib = |mib: u64| mib as f64 / 1024.0;
-    let free = |g: &Gpu| gib(g.total_mib.saturating_sub(g.used_mib));
-    let mut s = match gpus.iter().find(|g| g.index.to_string() == picked) {
-        Some(g) => format!("GPU {} has {:.1} GB free of {:.1} GB: not enough for the model, which needs about 22 GB.", g.index, free(g), gib(g.total_mib)),
-        None => "The GPU has too little free memory for the model, which needs about 22 GB.".to_string(),
-    };
-    for g in gpus.iter().filter(|g| g.index.to_string() != picked) {
-        s.push_str(&format!(" GPU {} has {:.1} GB free.", g.index, free(g)));
-    }
-    s.push_str(" Close what is using a card, then press Start.");
-    s
+/// log says the card has no room: what each card has free and what the
+/// model needs — the answer is on the screen, not in a log.
+fn no_room_text(gpus: &[Gpu]) -> String {
+    let free = |g: &Gpu| g.total_mib.saturating_sub(g.used_mib) as f64 / 1024.0;
+    let cards: Vec<String> = gpus.iter().map(|g| format!("GPU {} has {:.1} GB free", g.index, free(g))).collect();
+    let cards = if cards.is_empty() { "the GPU is full".to_string() } else { cards.join(", ") };
+    format!(
+        "No GPU has room for the model: {cards}. It needs about 22 GB all on a card, or about 16 GB in hybrid mode. Close what is using a card, then press Start."
+    )
 }
 
 /// nvidia-smi's CSV into GPUs: "0, NVIDIA RTX PRO 4000 Blackwell, 24576, 1024".
@@ -966,6 +1065,7 @@ impl Chat {
         self.dl_rate = 0.0;
         self.model_ready = false;
         self.preparing = false;
+        self.idle();
         let _ = cx.after("boot-prepare", 400, "boot_prepare", ());
     }
 
@@ -1114,9 +1214,6 @@ impl Chat {
             }
             _ = h.model_present();
             // ---- the engine, on the GPU the window picked ----
-            let starting = Arc::new(AtomicBool::new(true));
-            let h_log = h.clone();
-            let quiet = starting.clone();
             // The bar's clock: wall-clock ms now — an effect has no `Cx`,
             // and the cell wants a time that means the same everywhere.
             let now = std::time::SystemTime::now()
@@ -1142,105 +1239,163 @@ impl Chat {
                 _ = aio::rt().spawn_blocking(move || warm_file(&weights, epoch, &h_warm)).await;
                 _ = h.load_tick("Starting the engine".to_string(), 0);
             }
-            // The reply's answer quota (each request's max_tokens) is kept
-            // aside: reasoning gets its own, larger room on top of it,
-            // clamped by the window — a deep think can never starve the
-            // answer to nothing, and a loop cannot run forever.
-            let cmd = aio::process::Command::new(&cfg.bin)
-                .args([
-                    "serve",
-                    cfg.model.as_str(),
-                    "--backend",
-                    "cuda",
-                    "--drafter",
-                    cfg.drafter.as_str(),
-                    "--context",
-                    "32768",
-                    "--parallel",
-                    "1",
-                    "--kv-cache",
-                    "fp8",
-                    "--thinking-reserve",
-                    "16384",
-                    "--no-update-check",
-                    "--host",
-                    cfg.host.as_str(),
-                    "--port",
-                    &cfg.port.to_string(),
-                ])
-                .env("TF_DFLASH2_SUFFIX", "1")
-                .env("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
-                .env("CUDA_VISIBLE_DEVICES", gpu.as_str());
+            // How the model is held: all on the card when it has the room,
+            // else hybrid — the plans in order, each tried until one serves.
+            let ram_gib = meminfo_gib(&meminfo, "MemTotal:").unwrap_or(u64::MAX);
+            let list = aio::rt().spawn_blocking(query_gpus).await.unwrap_or_default();
+            let plans = attempts(&list, &gpu, ram_gib);
+            _ = h.gpus_found(list);
+            // Hybrid reads the recipe's expert ranking from a file: the
+            // app carries it, and lays it down beside its cache.
+            let profile = aio::paths::app_dirs().map(|d| d.cache.join("qwen4exp-40x256.prof")).unwrap_or_default();
+            if plans.iter().any(|(_, p)| p.lines > 0) {
+                let to = profile.clone();
+                let wrote = aio::rt()
+                    .spawn_blocking(move || {
+                        if let Some(dir) = to.parent() {
+                            std::fs::create_dir_all(dir)?;
+                        }
+                        std::fs::write(&to, EXPERT_PROFILE)
+                    })
+                    .await;
+                if !matches!(wrote, Ok(Ok(()))) {
+                    _ = h.engine_failed(format!("could not write the hybrid profile to {}", profile.display()));
+                    return;
+                }
+            }
             // The recipe launcher's rule: under 48 GiB of RAM the ~20.8 GB
             // n-gram table stays in the page cache, not in anonymous
             // memory — a 32 GB host loads instead of being OOM-killed. A
-            // value the user set themselves wins.
-            let low_ram = meminfo_gib(&meminfo, "MemTotal:").is_some_and(|g| g < 48);
-            let cmd = if low_ram && std::env::var_os("TF_FLASHNEXT_PLE_HOLD").is_none() {
-                cmd.env("TF_FLASHNEXT_PLE_HOLD", "mapped")
-            } else {
-                cmd
-            };
-            let cmd = cmd
-                .on_line(move |l, _| {
+            // value the user set themselves wins. Hybrid always maps it.
+            let low_ram = ram_gib < 48 && std::env::var_os("TF_FLASHNEXT_PLE_HOLD").is_none();
+            let url = format!("{}/health", cfg.base());
+            for (n, (gpu, plan)) in plans.iter().enumerate() {
+                _ = h.engine_trying(plan.mode.to_string(), gpu.clone());
+                let starting = Arc::new(AtomicBool::new(true));
+                let no_room = Arc::new(AtomicBool::new(false));
+                let (h_log, quiet, full) = (h.clone(), starting.clone(), no_room.clone());
+                // The reply's answer quota (each request's max_tokens) is kept
+                // aside: reasoning gets its own, larger room on top of it,
+                // clamped by the window — a deep think can never starve the
+                // answer to nothing, and a loop cannot run forever.
+                let mut cmd = aio::process::Command::new(&cfg.bin)
+                    .args([
+                        "serve",
+                        cfg.model.as_str(),
+                        "--backend",
+                        "cuda",
+                        "--drafter",
+                        cfg.drafter.as_str(),
+                        "--context",
+                        "32768",
+                        "--parallel",
+                        "1",
+                        "--kv-cache",
+                        "fp8",
+                        "--thinking-reserve",
+                        "16384",
+                        "--no-update-check",
+                        "--host",
+                        cfg.host.as_str(),
+                        "--port",
+                        &cfg.port.to_string(),
+                    ])
+                    .env("TF_DFLASH2_SUFFIX", "1")
+                    .env("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+                    .env("CUDA_VISIBLE_DEVICES", gpu.as_str());
+                if plan.lines > 0 {
+                    // The recipe's cold-expert offload, as its 4.00 bpw
+                    // preset sets it: the experts used most stay on the
+                    // card, the rest are served from pinned host memory.
+                    cmd = cmd
+                        .env("TF_FITQ_EXPERT_OFFLOAD", "1")
+                        .env("TF_FITQ_EXPERT_LINES", plan.lines.to_string())
+                        .env("TF_FITQ_EXPERT_PROFILE", &profile)
+                        .env("TF_FLASHNEXT_CHUNK", "512")
+                        .env("TF_FLASHNEXT_PLE_HOLD", "mapped")
+                        .env("TENSORFOLD_MEMORY_RESERVE_GIB", "0.75");
+                } else if low_ram {
+                    cmd = cmd.env("TF_FLASHNEXT_PLE_HOLD", "mapped");
+                }
+                let cmd = cmd.on_line(move |l, _| {
+                    if no_room_line(l) {
+                        full.store(true, Ordering::Relaxed);
+                    }
                     if quiet.load(Ordering::Relaxed) {
                         _ = h_log.engine_line(l.to_string());
                     }
                 });
-            match cmd.spawn() {
-                Ok(mut child) => {
-                    // Up to 20 minutes: a 40 GB pack loads from disk into
-                    // VRAM. An engine that dies early says why in its log
-                    // lines (the window keeps the last ones), and Stop
-                    // works at any moment — the wait is never a trap.
-                    let url = format!("{}/health", cfg.base());
-                    let mut ready = false;
-                    let mut died: Option<String> = None;
-                    for _ in 0..600 {
-                        // One tick: the engine's exit races the clock. An
-                        // engine that dies early says why in its log lines —
-                        // the window learns in seconds, it does not stare at
-                        // "starting" for the whole 20 minutes. aio's wait is
-                        // re-askable: a cut-short tick leaves its reaper
-                        // running, and the next tick picks the same wait up.
-                        match aio::time::timeout(Duration::from_secs(2), child.wait()).await {
-                            Ok(Ok(status)) => {
-                                died = Some(format!("engine exited: {status} — see the engine log"));
-                                break;
-                            }
-                            Ok(Err(e)) => {
-                                died = Some(format!("engine could not be waited on: {e}"));
-                                break;
-                            }
-                            Err(_) => {}
+                let mut child = match cmd.spawn() {
+                    Ok(child) => child,
+                    Err(e) => {
+                        _ = h.engine_failed(format!("could not start the engine: {e}"));
+                        return;
+                    }
+                };
+                let pid = child.id();
+                // Up to 20 minutes: a 40 GB pack loads from disk into
+                // VRAM. An engine that dies early says why in its log
+                // lines (the window keeps the last ones), and Stop
+                // works at any moment — the wait is never a trap.
+                let mut ready = false;
+                let mut died: Option<String> = None;
+                for _ in 0..600 {
+                    // One tick: the engine's exit races the clock. An
+                    // engine that dies early says why in its log lines —
+                    // the window learns in seconds, it does not stare at
+                    // "starting" for the whole 20 minutes. aio's wait is
+                    // re-askable: a cut-short tick leaves its reaper
+                    // running, and the next tick picks the same wait up.
+                    match aio::time::timeout(Duration::from_secs(2), child.wait()).await {
+                        Ok(Ok(status)) => {
+                            died = Some(format!("engine exited: {status} — see the engine log"));
+                            break;
                         }
-                        if let Ok(body) = aio::fetch(&url).await
-                            && health_ok(&body) {
-                                ready = true;
-                                break;
-                            }
+                        Ok(Err(e)) => {
+                            died = Some(format!("engine could not be waited on: {e}"));
+                            break;
+                        }
+                        Err(_) => {}
                     }
-                    starting.store(false, Ordering::Relaxed);
-                    if let Some(why) = died {
-                        _ = h.engine_exited(why);
-                        return;
+                    if let Ok(Some((vram, ram))) = aio::rt().spawn_blocking(move || engine_usage(pid)).await {
+                        _ = h.engine_usage(vram, ram);
                     }
-                    if !ready {
-                        _ = h.engine_failed("no healthy server within 20 min — see the engine log".to_string());
-                        return;
-                    }
-                    _ = h.engine_ready();
-                    // Held from here on: the effect lives while the engine
-                    // does. A stop (or the app's end) drops it, and its tree
-                    // with it — never a process match.
-                    match child.wait().await {
-                        Ok(status) => _ = h.engine_exited(format!("engine exited: {status}")),
-                        Err(e) => _ = h.engine_exited(format!("engine could not be waited on: {e}")),
-                    }
+                    if let Ok(body) = aio::fetch(&url).await
+                        && health_ok(&body) {
+                            ready = true;
+                            break;
+                        }
                 }
-                Err(e) => {
-                    starting.store(false, Ordering::Relaxed);
-                    _ = h.engine_failed(format!("could not start the engine: {e}"));
+                starting.store(false, Ordering::Relaxed);
+                if let Some(why) = died {
+                    // No room this way: the next plan holds less on the card.
+                    if no_room.load(Ordering::Relaxed) && n + 1 < plans.len() {
+                        continue;
+                    }
+                    _ = h.engine_exited(why);
+                    return;
+                }
+                if !ready {
+                    _ = h.engine_failed("no healthy server within 20 min — see the engine log".to_string());
+                    return;
+                }
+                _ = h.engine_ready();
+                // Held from here on: the effect lives while the engine
+                // does, reading what it uses every few seconds. A stop (or
+                // the app's end) drops it, and its tree with it — never a
+                // process match.
+                loop {
+                    match aio::time::timeout(Duration::from_secs(5), child.wait()).await {
+                        Ok(Ok(status)) => _ = h.engine_exited(format!("engine exited: {status}")),
+                        Ok(Err(e)) => _ = h.engine_exited(format!("engine could not be waited on: {e}")),
+                        Err(_) => {
+                            if let Ok(Some((vram, ram))) = aio::rt().spawn_blocking(move || engine_usage(pid)).await {
+                                _ = h.engine_usage(vram, ram);
+                            }
+                            continue;
+                        }
+                    }
+                    return;
                 }
             }
         }));
@@ -1271,6 +1426,7 @@ impl Chat {
             self.load_phase = String::new();
             self.load_pct = 0;
         }
+        self.idle();
         self.preparing = false;
     }
 
@@ -1350,6 +1506,39 @@ impl Chat {
         self.load_started = started_at;
     }
 
+    /// One plan's try begins: its mode and its card show, and the bar and
+    /// the log start over — a plan before it that found no room left its lines.
+    pub fn engine_trying(&mut self, mode: String, gpu: String) {
+        if self.engine == STARTING {
+            // A card other than the pick: the pick had no room. The picker
+            // shows where the engine really runs, and the next start
+            // chooses the freest card again.
+            if gpu != self.gpu {
+                self.gpu = gpu;
+                self.gpu_picked = false;
+            }
+            self.mode = mode;
+            self.engine_log = vec![];
+            self.load_phase = "Starting the engine".into();
+            self.load_pct = 0;
+        }
+    }
+
+    /// What the engine holds, as the effect just read it.
+    pub fn engine_usage(&mut self, vram_mib: u64, ram_mib: u64) {
+        if self.engine == STARTING || self.engine == READY {
+            self.vram_mib = vram_mib;
+            self.ram_mib = ram_mib;
+        }
+    }
+
+    /// No engine, no mode and nothing held.
+    fn idle(&mut self) {
+        self.mode = String::new();
+        self.vram_mib = 0;
+        self.ram_mib = 0;
+    }
+
     /// The read-ahead's progress: the bar's phase and percent, set as they are.
     pub fn load_tick(&mut self, phase: String, pct: u8) {
         if self.engine == STARTING {
@@ -1366,6 +1555,7 @@ impl Chat {
     pub fn engine_failed(&mut self, msg: String) {
         self.engine = FAILED.into();
         self.preparing = false;
+        self.idle();
         self.error = Some(msg);
     }
 
@@ -1374,8 +1564,9 @@ impl Chat {
     pub fn engine_exited(&mut self, msg: String) {
         self.engine = STOPPED.into();
         self.preparing = false;
-        let no_room = self.engine_log.iter().any(|l| l.contains("fits no stream"));
-        self.error = Some(if no_room { no_room_text(&self.gpus, &self.gpu) } else { msg });
+        self.idle();
+        let no_room = self.engine_log.iter().any(|l| no_room_line(l));
+        self.error = Some(if no_room { no_room_text(&self.gpus) } else { msg });
     }
 }
 
@@ -1397,6 +1588,7 @@ pub fn App() -> View {
                 GpuPicker {}
                 ReasoningPicker {}
                 MaxTokensPicker {}
+                Usage {}
             }
             div { class: "column",
                 SpeedBar {}
@@ -1450,6 +1642,34 @@ fn Toolbar() -> View {
                     Button { "data-t": "start-engine", variant: Variant::Primary, size: Size::Sm,
                         disabled: busy.get(), onclick: move |_| _ = act!(boot_prepare()), "Start" }
                 }
+            }
+        }
+    }
+}
+
+/// MiB the way the window says memory: "15.3 GB".
+fn gb_text(mib: u64) -> String {
+    format!("{:.1} GB", mib as f64 / 1024.0)
+}
+
+/// Where the model lives right now: the mode — GPU-only, or hybrid with
+/// part of it in host memory — and what the engine holds of each, so the
+/// mode is plain to see, not inferred from the speed.
+#[component]
+fn Usage() -> View {
+    let mode = part(|c| &c.mode);
+    let vram = part(|c| &c.vram_mib);
+    let ram = part(|c| &c.ram_mib);
+    let hybrid = memo(move || mode.with(|m| m == HYBRID));
+    rsx! {
+        if !mode.with(|m| m.is_empty()) {
+            div { class: "usage", "data-t": "usage",
+                span { class: if hybrid.get() { "mode hybrid" } else { "mode" }, "data-t": "mode",
+                    title: if hybrid.get() { "Hybrid: the card holds the experts used most, host memory the rest. Slower than GPU-only." }
+                        else { "GPU-only: the whole model is on the card. The fastest mode." },
+                    if hybrid.get() { "Hybrid" } else { "GPU-only" } }
+                span { "data-t": "vram", "VRAM {gb_text(vram.get())}" }
+                span { "data-t": "ram", "RAM {gb_text(ram.get())}" }
             }
         }
     }
@@ -1877,6 +2097,46 @@ mod tests {
         assert_eq!(speed(0, 0, 0), 0);
     }
 
+    /// The plans, best first: all on the card when it has the room, then
+    /// hybrid holding less at each step; hybrid only with the RAM for it;
+    /// and never no plan at all.
+    #[test]
+    fn the_plans_start_with_the_fastest_that_fits() {
+        let modes = |free, ram| plans(free, ram).iter().map(|p| (p.mode, p.lines)).collect::<Vec<_>>();
+        assert_eq!(modes(24_450, 186), [(GPU_ONLY, 0), (HYBRID, 128), (HYBRID, 96), (HYBRID, 64)]);
+        assert_eq!(modes(20_991, 186), [(HYBRID, 128), (HYBRID, 96), (HYBRID, 64)], "20.5 GiB free: hybrid");
+        assert_eq!(modes(24_450, 16), [(GPU_ONLY, 0)], "a 16 GB machine cannot pin the experts");
+        assert!(modes(7_270, 186).is_empty(), "7 GiB free: not even hybrid's weights fit");
+
+        // The cards in order: the pick first, then the freest; a full pick
+        // is passed over for the card beside it.
+        let card = |index, used_mib| Gpu { index, name: "A".into(), total_mib: 24467, used_mib };
+        let desk_and_busy = [card(0, 3476), card(1, 17197)];
+        let tries = attempts(&desk_and_busy, "1", 186);
+        assert_eq!(tries[0], ("0".to_string(), Plan { mode: HYBRID, lines: 128 }), "the full pick has no plan");
+        let both_free = [card(0, 3476), card(1, 17)];
+        let tries = attempts(&both_free, "0", 186);
+        assert_eq!(tries[0], ("0".to_string(), Plan { mode: HYBRID, lines: 128 }), "the pick comes first");
+        assert_eq!(tries[3], ("1".to_string(), Plan { mode: GPU_ONLY, lines: 0 }), "then the other card");
+        let full = [card(0, 20000), card(1, 20000)];
+        assert_eq!(attempts(&full, "1", 186), [("1".to_string(), Plan { mode: GPU_ONLY, lines: 0 })], "no plan: the engine says why");
+        assert_eq!(attempts(&[], "0", 186).len(), 1, "no GPU list: one try on the pick");
+        assert!(no_room_line("tensorfold: the CUDA memory budget fits no stream: one at a 32768-token window"));
+        assert!(no_room_line("tensorfold: the checkpoint's 11.8 GiB of weights do not fit the 6.3 GiB the CUDA memory budget grants"));
+        assert!(!no_room_line("info: flashnext: load: layers 5.1 s"));
+    }
+
+    /// What the engine holds: its line of nvidia-smi's per-process CSV,
+    /// and its resident memory from /proc.
+    #[test]
+    fn the_engine_usage_reads() {
+        let out = "3254938, 310\n3968054, 15696\n";
+        assert_eq!(parse_app_vram(out, 3968054), Some(15696));
+        assert_eq!(parse_app_vram(out, 42), None);
+        assert_eq!(proc_kb("Name:\ttensorfold\nVmRSS:\t24154172 kB\n", "VmRSS:"), Some(24154172));
+        assert_eq!(gb_text(15696), "15.3 GB");
+    }
+
     /// The low-RAM rule reads the machine's RAM from /proc/meminfo.
     #[test]
     fn the_ram_reads_from_meminfo() {
@@ -2170,12 +2430,21 @@ mod tests {
         h.engine_line("tensorfold: the CUDA memory budget fits no stream: one at a 32768-token window takes 0.64 GiB".into()).unwrap();
         h.engine_exited("engine exited: exit status: 1".into()).unwrap();
         let said = h.state().error.clone().unwrap();
-        assert!(said.starts_with("GPU 0 has 20.5 GB free of 23.9 GB"), "{said}");
-        assert!(said.contains("GPU 1 has 7.8 GB free"), "{said}");
+        assert!(said.starts_with("No GPU has room for the model: GPU 0 has 20.5 GB free, GPU 1 has 7.8 GB free."), "{said}");
 
         h.engine_starting(2).unwrap();
+        h.pick_gpu("1".into()).unwrap_err(); // locked while it starts: the pick below is the engine's
+        h.engine_trying(HYBRID.into(), "1".into()).unwrap();
+        h.engine_usage(15696, 23588).unwrap();
+        assert_eq!(h.state().mode, HYBRID);
+        assert_eq!(h.state().gpu, "1", "the picker shows the card the engine runs on");
+        assert_eq!((h.state().vram_mib, h.state().ram_mib), (15696, 23588));
         h.engine_exited("engine exited: exit status: 2".into()).unwrap();
         assert_eq!(h.state().error.as_deref(), Some("engine exited: exit status: 2"));
+        assert_eq!(h.state().mode, "", "no engine, no mode");
+        assert_eq!(h.state().vram_mib, 0);
+        h.engine_usage(1, 1).unwrap();
+        assert_eq!(h.state().ram_mib, 0, "a late reading of a gone engine is ignored");
     }
 
     /// The plan's cell logic: ticks only while fetching, pause keeps the
@@ -2398,11 +2667,17 @@ mod tests {
                         { "index": 0, "name": "RTX A", "total_mib": 24576, "used_mib": 1024 },
                         { "index": 1, "name": "RTX B", "total_mib": 24576, "used_mib": 2048 }
                     ],
-                    "gpu": "1"
+                    "gpu": "1",
+                    "mode": "hybrid",
+                    "vram_mib": 15696,
+                    "ram_mib": 23588
                 }))
             })
             .app(App);
         assert_eq!(ui.text("engine"), READY);
+        assert_eq!(ui.text("mode"), "Hybrid", "the mode is plain to see");
+        assert_eq!(ui.text("vram"), "VRAM 15.3 GB");
+        assert_eq!(ui.text("ram"), "RAM 23.0 GB");
         assert!(ui.present("stop"), "the reply can be cut");
         ui.type_text("draft", "again");
         assert!(!ui.present("send"), "busy: one request at a time — the stop holds the send's place");

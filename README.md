@@ -6,14 +6,17 @@ drafter, on an NVIDIA Blackwell GPU. Start the app and chat; nothing else to set
 What it does on its own:
 
 - downloads the model and the drafter on first start (40 GB, resumable, SHA-256 checked),
-- picks the GPU with the most free memory (you can pick another),
+- picks the GPU with the most free memory (you can pick another; a full pick is passed over),
+- runs **GPU-only** when a card has about 22 GB free (the fastest), else **hybrid**: the experts used
+  most on the card, the rest in host memory (about 16 GB of GPU, 32 GB of RAM or more). The window
+  shows the mode and the GPU memory and RAM the engine holds,
 - reads the model into memory at the disk's full speed, then starts the engine with the recipe's
   fastest lossless settings (about 20 s from a cold NVMe disk) and shows the load as it happens,
 - shows every reply's speed in tok/s, and serves an OpenAI-compatible API at `http://127.0.0.1:8000/v1`.
 
 ## Needs
 
-- An NVIDIA Blackwell GPU with 24 GB or more, about 22 GB of it free, and `nvidia-smi`.
+- An NVIDIA Blackwell GPU and `nvidia-smi`: about 22 GB free for GPU-only, about 16 GB for hybrid.
 - The engine, built once: clone [Qwen4-TensorFold-FITQ](https://github.com/aktor-lab/Qwen4-TensorFold-FITQ),
   run `./scripts/install.sh`, then point `QWEN_FITQ_ENGINE_BIN` at its `tensorfold-native`.
 - `ax` ([aio-rs](https://github.com/riagentic/aio-rs)'s install script), then `ax setup` once per machine.
@@ -48,3 +51,6 @@ The app is `src/lib.rs` (its cell, its effects, its window), styled by `assets/s
 `app/` is its launcher; `aio.toml` its one config. Its version is `[app] version` in `aio.toml`
 plus the commit count. It is built on aio-rs v0.6.6 (`ax pin` says which and moves it); the
 guide: https://github.com/riagentic/aio-rs/blob/v0.6.6/docs/README.md
+
+`assets/qwen4exp-40x256.prof` is the expert ranking hybrid mode reads, from
+[Qwen4-TensorFold-FITQ](https://github.com/aktor-lab/Qwen4-TensorFold-FITQ) (`configs/profiles`, Apache-2.0).
