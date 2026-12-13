@@ -14,7 +14,7 @@ use aio::kit::{Alert, Button, Input, Markdown, Opt, Progress, Select, Size, Spin
 use aio::prelude::*;
 use aio::ui::prelude::*;
 use std::io::{BufRead, Read};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -306,6 +306,27 @@ fn folder_name(dir: &str) -> String {
     std::path::Path::new(dir).file_name().map_or_else(|| dir.to_string(), |n| n.to_string_lossy().into_owned())
 }
 
+/// The packs' home: the recipe's /opt/models/fitq where it exists, else a
+/// folder the user owns — a fresh machine downloads with no root and no
+/// setup.
+fn packs_home() -> std::path::PathBuf {
+    let shared = std::path::Path::new("/opt/models/fitq");
+    if shared.is_dir() { shared.to_path_buf() } else { aio::paths::xdg_data_home().join("fitq") }
+}
+
+/// The packs the model picker offers: what is in `home` now, then the
+/// `known` finds of an earlier search whose weights are still there. No
+/// search of the computer: one folder is read. Blocking.
+fn local_packs(home: &std::path::Path, known: &[Found]) -> Vec<Found> {
+    let mut packs = scan(&[home.to_path_buf()], &[], &|_| true).packs;
+    for p in known {
+        if !packs.iter().any(|q| q.dir == p.dir) && pack_file(std::path::Path::new(&p.dir)).is_some() {
+            packs.push(p.clone());
+        }
+    }
+    packs
+}
+
 impl EngineCfg {
     /// Where everything is, most explicit first: an environment variable,
     /// then what the search found on this computer (`dir`, `own`, `bin`,
@@ -320,11 +341,7 @@ impl EngineCfg {
                 .display()
                 .to_string()
         });
-        // The packs' home: the recipe's /opt/models/fitq where it exists,
-        // else a folder the user owns — a fresh machine downloads with no
-        // root and no setup.
-        let shared = std::path::Path::new("/opt/models/fitq");
-        let home = if shared.is_dir() { shared.to_path_buf() } else { aio::paths::xdg_data_home().join("fitq") };
+        let home = packs_home();
         let env_model = env("QWEN_FITQ_MODEL_DIR");
         let own_pack = env_model.is_some() || (!dir.is_empty() && own);
         let model = env_model.or(some(dir)).unwrap_or_else(|| home.join(PACK_NAME).display().to_string());
@@ -820,6 +837,21 @@ fn parse_nvidia_smi(out: &str) -> Vec<Gpu> {
             })
         })
         .collect()
+}
+
+/// The process of the engine started last, 0 before the first.
+static ENGINE_PID: AtomicU32 = AtomicU32::new(0);
+
+/// Waits until a stopped engine is gone, 15 s at most: until then its card
+/// looks full and its port taken, and a restart would move to another card.
+async fn engine_gone(pid: u32) {
+    let proc = std::path::PathBuf::from(format!("/proc/{pid}"));
+    for _ in 0..150 {
+        if pid == 0 || !proc.exists() {
+            return;
+        }
+        aio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// The machine's GPUs, one question to nvidia-smi. Blocking.
@@ -1346,11 +1378,14 @@ impl Chat {
     /// button's: is the model in place, and the engine? Then
     /// `boot_checked` goes on, or asks.
     pub fn boot_check(&mut self, cx: &Cx) {
-        let cfg = self.cfg();
+        let (cfg, known) = (self.cfg(), self.found.clone());
         cx.run(Effect::new("boot", move |h: Handle<Chat>| async move {
-            let ((model, engine, need, free), gpus) =
-                aio::rt().spawn_blocking(move || (in_place(&cfg), query_gpus())).await.unwrap_or_default();
+            let ((model, engine, need, free), gpus, packs) = aio::rt()
+                .spawn_blocking(move || (in_place(&cfg), query_gpus(), local_packs(&packs_home(), &known)))
+                .await
+                .unwrap_or_default();
             _ = h.gpus_found(gpus);
+            _ = h.packs_listed(packs);
             _ = h.boot_checked(model, engine, need, free);
         }));
     }
@@ -1458,6 +1493,30 @@ impl Chat {
         Ok(())
     }
 
+    /// The packs the picker offers, as the boot's look listed them.
+    pub fn packs_listed(&mut self, packs: Vec<Found>) {
+        if self.setup != SETUP_SEARCHING && self.setup != SETUP_PICK {
+            self.found = packs;
+        }
+    }
+
+    /// The picker's choice: the engine stops, and starts again with that
+    /// pack. The pack already in use: nothing happens.
+    pub fn pick_model(&mut self, cx: &Cx, dir: String) -> aio::Result {
+        aio::ensure!(!self.busy, "wait for the reply, or stop it");
+        let i = self.found.iter().position(|p| p.dir == dir);
+        aio::ensure!(i.is_some(), "no such pack");
+        if self.cfg().model == dir {
+            return Ok(());
+        }
+        self.stop_engine(cx);
+        self.take(i.unwrap_or_default());
+        self.setup = String::new();
+        self.error = None;
+        self.boot_check(cx);
+        Ok(())
+    }
+
     /// The person allowed the download: it begins, and later launches go
     /// on with it without asking.
     pub fn allow_download(&mut self, cx: &Cx) -> aio::Result {
@@ -1472,6 +1531,7 @@ impl Chat {
     /// the card that is freest now, not the one that was at boot.
     pub fn boot_prepare(&mut self, cx: &Cx) {
         cx.run(Effect::new("gpus", move |h: Handle<Chat>| async move {
+            engine_gone(ENGINE_PID.load(Ordering::Relaxed)).await;
             let list = aio::rt().spawn_blocking(query_gpus).await.unwrap_or_default();
             _ = h.gpus_found(list);
             _ = h.start_prepare();
@@ -1557,6 +1617,7 @@ impl Chat {
         cx.run(Effect::new("prepare", move |h: Handle<Chat>| async move {
             // A beat for a cancelled downloader to let go of its file.
             aio::time::sleep(Duration::from_millis(120)).await;
+            engine_gone(ENGINE_PID.load(Ordering::Relaxed)).await;
             let (model_dir, draft_dir, own_pack) = (cfg.model.clone(), cfg.drafter.clone(), cfg.own_pack);
             let h_dl = h.clone();
             let planned =
@@ -1737,6 +1798,7 @@ impl Chat {
                     }
                 };
                 let pid = child.id();
+                ENGINE_PID.store(pid, Ordering::Relaxed);
                 // Up to 20 minutes: a 40 GB pack loads from disk into
                 // VRAM. An engine that dies early says why in its log
                 // lines (the window keeps the last ones), and Stop
@@ -2014,6 +2076,7 @@ pub fn App() -> View {
         main { class: "app",
             Toolbar {}
             div { class: "settings",
+                ModelPicker {}
                 GpuPicker {}
                 ReasoningPicker {}
                 MaxTokensPicker {}
@@ -2207,6 +2270,40 @@ fn GpuPicker() -> View {
                 Button { "data-t": "gpus-refresh", "aria-label": "Refresh GPUs", title: "Refresh GPUs",
                     variant: Variant::Ghost, size: Size::Sm,
                     onclick: move |_| _ = act!(refresh_gpus()), "↻" }
+            }
+        }
+    }
+}
+
+/// A pack as the picker names it: its folder, its size, and whether it is
+/// the official one.
+fn pack_label(p: &Found) -> String {
+    format!("{} · {}{}", folder_name(&p.dir), human_bytes(p.bytes), if p.official { " · official" } else { "" })
+}
+
+/// The model picker: the packs on this computer, when there is more than
+/// one. A pick restarts the engine with it. A model folder named by
+/// QWEN_FITQ_MODEL_DIR wins over any pick, so then there is no picker.
+#[component]
+fn ModelPicker() -> View {
+    let found = part(|c| &c.found);
+    let (dir, own) = (part(|c| &c.model_dir), part(|c| &c.model_own));
+    let busy = part(|c| &c.busy);
+    let setup = part(|c| &c.setup);
+    let current = memo(move || EngineCfg::of(&dir.get(), own.get(), "").model);
+    let show = memo(move || {
+        found.with(|f| f.len() > 1) && setup.with(|s| s.is_empty()) && std::env::var_os("QWEN_FITQ_MODEL_DIR").is_none()
+    });
+    let options = memo(move || {
+        found.with(|f| f.iter().map(|p| Opt { label: pack_label(p), ..Opt::from(p.dir.clone()) }).collect::<Vec<Opt>>())
+    });
+    rsx! {
+        if show.get() {
+            div { class: "pick model-pick",
+                label { class: "pick",
+                    span { "Model" }
+                    Select { "data-t": "model", "aria-label": "Model", value: current.get(), disabled: busy.get(),
+                        onchange: move |v| _ = act!(pick_model(v)), options: options.get() } }
             }
         }
     }
@@ -2793,6 +2890,34 @@ mod tests {
         assert_eq!((h.state().setup.as_str(), h.state().engine_bin.as_str()), ("", "/opt/tf/tensorfold-native"));
     }
 
+    /// The picker: the listed packs are offered, a pick becomes the model,
+    /// and the list reads one folder plus the earlier finds still there.
+    #[test]
+    fn the_model_picker_switches_the_pack() {
+        let pack = |dir: &str, official| Found { dir: dir.into(), bytes: PACK_BYTES, official };
+        let mut t = TestCells::new();
+        let h = t.seeded::<Chat>(json!({}));
+        h.packs_listed(vec![pack("/p/official", true), pack("/p/swift", false)]).unwrap();
+        assert!(h.pick_model("/nowhere".into()).is_err());
+        h.pick_model("/p/swift".into()).unwrap();
+        assert_eq!((h.state().model_dir.as_str(), h.state().model_own), ("/p/swift", true));
+        h.pick_model("/p/official".into()).unwrap();
+        assert_eq!((h.state().model_dir.as_str(), h.state().model_own), ("/p/official", false));
+        assert_eq!(pack_label(&pack("/p/swift", false)), format!("swift · {}", human_bytes(PACK_BYTES)));
+        assert!(pack_label(&pack("/p/official", true)).ends_with(" · official"));
+
+        let home = std::env::temp_dir().join(format!("qwen-fitq-packs-{}", std::process::id()));
+        let (a, b) = (home.join("in/a"), home.join("elsewhere/b"));
+        for d in [&a, &b] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::File::create(d.join("model.fitq")).unwrap().set_len(MIN_PACK_BYTES).unwrap();
+        }
+        let known = [pack(&b.display().to_string(), false), pack("/gone", false)];
+        let dirs: Vec<String> = local_packs(&home.join("in"), &known).into_iter().map(|p| p.dir).collect();
+        assert_eq!(dirs, [a.display().to_string(), b.display().to_string()], "the folder's, then the finds still there");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
     /// A port another program holds is not free; once let go, it is.
     #[test]
     fn a_held_port_is_not_free() {
@@ -3325,6 +3450,16 @@ mod tests {
 
     /// The GPUs: the picker's pick is kept when it still exists, replaced
     /// when it does not, and locked while the engine runs.
+    #[test]
+    fn a_restart_waits_for_the_old_engine() {
+        let mut old = std::process::Command::new("sleep").arg("0.5").spawn().unwrap();
+        let pid = old.id();
+        let reaper = std::thread::spawn(move || old.wait());
+        aio::rt().block_on(engine_gone(pid));
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists(), "it returned before the end");
+        assert!(reaper.join().unwrap().is_ok());
+    }
+
     #[test]
     fn the_gpu_pick_follows_the_machine() {
         let mut t = TestCells::new();

@@ -42,6 +42,9 @@ Start it, and it looks in its own folder for the model and the engine.
 
 The engine itself is built once from its recipe (the window says how); the search then finds it.
 
+More than one pack in the packs' folder (the official one, your own from `model2fitq`): a **Model**
+picker shows beside the GPU picker. A pick restarts the engine with that pack.
+
 ## Settings
 
 In the window: the GPU, the reasoning level (Off, Low, High, XHigh) and the answer's token budget.

@@ -2,7 +2,7 @@
 # Every setting and its default: https://github.com/riagentic/aio-rs/blob/v0.6.6/docs/reference/aio-toml.md
 [app]
 id = "qwen-fitq"           # its data's home: never change it once it ran
-name = "qwen-fitq"
+name = "Qwen FITQ"
 mode = "standalone"         # standalone | client-server | client | server | cli
 version = "0.1"         # major.minor: ax numbers builds from git (0.1.<commit count>)
 lang = "en"             # the page's language, <html lang>

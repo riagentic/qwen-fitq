@@ -193,7 +193,7 @@ div.settings {
   font-size: 0.75rem;
 }
 
-div.gpu-pick select { max-width: 22rem; }
+div.gpu-pick select, div.model-pick select { max-width: 22rem; }
 div.gpu-pick .aio-btn { width: 1.75rem; padding: 0; }
 
 label.tokens-pick input {
