@@ -55,6 +55,10 @@ pub struct Gpu {
     pub name: String,
     pub total_mib: u64,
     pub used_mib: u64,
+    /// A monitor is connected to it, or it draws the desktop.
+    /// Absent in a list saved before it was asked for.
+    #[serde(default)]
+    pub display: bool,
 }
 
 /// A FITQ pack the search found on this computer: its folder, the size of
@@ -563,15 +567,23 @@ fn plans(free_mib: u64, ram_gib: u64) -> Vec<Plan> {
     plans
 }
 
+/// How good a card is when the app chooses: room for the whole model first,
+/// then no display (a model on the desktop's card makes the desktop stall),
+/// then the most free memory.
+fn card_rank(g: &Gpu) -> (bool, bool, u64) {
+    let free = g.total_mib.saturating_sub(g.used_mib);
+    (free >= GPU_ONLY_FREE_MIB, !g.display, free)
+}
+
 /// Every try, in order: the picked card's plans first, then the other
-/// cards', freest first — a pick whose card another program has since
+/// cards', best first — a pick whose card another program has since
 /// filled does not strand the app while the card beside it has room. With
 /// no plan anywhere (or no GPU list at all), the picked card still gets
 /// its one try: the engine says why not.
 fn attempts(gpus: &[Gpu], picked: &str, ram_gib: u64) -> Vec<(String, Plan)> {
     let free = |g: &Gpu| g.total_mib.saturating_sub(g.used_mib);
     let mut cards: Vec<&Gpu> = gpus.iter().collect();
-    cards.sort_by_key(|g| (g.index.to_string() != picked, std::cmp::Reverse(free(g))));
+    cards.sort_by_key(|g| (g.index.to_string() != picked, std::cmp::Reverse(card_rank(g))));
     let tries: Vec<(String, Plan)> = cards
         .iter()
         .flat_map(|g| plans(free(g), ram_gib).into_iter().map(|p| (g.index.to_string(), p)))
@@ -587,7 +599,7 @@ fn attempts(gpus: &[Gpu], picked: &str, ram_gib: u64) -> Vec<(String, Plan)> {
 /// the engine is already GPU-only, or no card has the room.
 fn faster_card(mode: &str, gpus: &[Gpu]) -> Option<u32> {
     let free = |g: &&Gpu| g.total_mib.saturating_sub(g.used_mib);
-    gpus.iter().filter(|g| mode == HYBRID && free(g) >= GPU_ONLY_FREE_MIB).max_by_key(free).map(|g| g.index)
+    gpus.iter().filter(|g| mode == HYBRID && free(g) >= GPU_ONLY_FREE_MIB).max_by_key(|g| card_rank(g)).map(|g| g.index)
 }
 
 /// What a search of this computer found.
@@ -834,6 +846,7 @@ fn parse_nvidia_smi(out: &str) -> Vec<Gpu> {
                 name: f[1].into(),
                 total_mib: f[2].parse().ok()?,
                 used_mib: f[3].parse().ok()?,
+                display: f.get(4).is_some_and(|v| *v == "Yes") || f.get(5).is_some_and(|v| *v == "Enabled"),
             })
         })
         .collect()
@@ -857,7 +870,7 @@ async fn engine_gone(pid: u32) {
 /// The machine's GPUs, one question to nvidia-smi. Blocking.
 fn query_gpus() -> Vec<Gpu> {
     match std::process::Command::new("nvidia-smi")
-        .args(["--query-gpu=index,name,memory.total,memory.used", "--format=csv,noheader,nounits"])
+        .args(["--query-gpu=index,name,memory.total,memory.used,display_attached,display_active", "--format=csv,noheader,nounits"])
         .output()
     {
         Ok(o) if o.status.success() => parse_nvidia_smi(&String::from_utf8_lossy(&o.stdout)),
@@ -867,10 +880,13 @@ fn query_gpus() -> Vec<Gpu> {
 
 /// One line of the picker: "GPU 0 · RTX PRO 4000 Blackwell · 22.5 GB free".
 fn gpu_label(g: &Gpu) -> String {
-    let mut s = format!("GPU {} · {}", g.index, g.name);
+    let mut s = format!("GPU {} · {}", g.index, g.name.trim_start_matches("NVIDIA "));
     if g.total_mib > 0 {
         let free = g.total_mib.saturating_sub(g.used_mib) as f64 / 1024.0;
         s.push_str(&format!(" · {free:.1} GB free"));
+    }
+    if g.display {
+        s.push_str(" · display");
     }
     s
 }
@@ -1548,8 +1564,8 @@ impl Chat {
     }
 
     /// What nvidia-smi said: the picker's options. The person's pick is
-    /// kept while it exists; with no pick yet, the freest card is taken —
-    /// the model fits where the desktop is not.
+    /// kept while it exists; with no pick yet, the best card is taken
+    /// (`card_rank`): one without the desktop, when it has the room.
     pub fn gpus_found(&mut self, list: Vec<Gpu>) {
         if list.is_empty() {
             return;
@@ -1559,7 +1575,7 @@ impl Chat {
         let gone = !self.gpus.iter().any(|g| g.index.to_string() == self.gpu);
         if gone || (!self.gpu_picked && !running) {
             // max_by_key keeps the last of equals: reversed, the lowest index wins a tie.
-            if let Some(g) = self.gpus.iter().rev().max_by_key(|g| g.total_mib.saturating_sub(g.used_mib)) {
+            if let Some(g) = self.gpus.iter().rev().max_by_key(|g| card_rank(g)) {
                 self.gpu = g.index.to_string();
             }
         }
@@ -2934,7 +2950,7 @@ mod tests {
     /// there. Never while GPU-only, never with no room.
     #[test]
     fn the_faster_card_is_offered_to_a_hybrid_engine() {
-        let gpu = |index, used_mib| Gpu { index, name: "x".into(), total_mib: 24_467, used_mib };
+        let gpu = |index, used_mib| Gpu { index, name: "x".into(), total_mib: 24_467, used_mib, display: false };
         let cards = [gpu(0, 19_000), gpu(1, 400)];
         assert_eq!(faster_card(HYBRID, &cards), Some(1));
         assert_eq!(faster_card(GPU_ONLY, &cards), None);
@@ -2955,7 +2971,7 @@ mod tests {
 
         // The cards in order: the pick first, then the freest; a full pick
         // is passed over for the card beside it.
-        let card = |index, used_mib| Gpu { index, name: "A".into(), total_mib: 24467, used_mib };
+        let card = |index, used_mib| Gpu { index, name: "A".into(), total_mib: 24467, used_mib, display: false };
         let desk_and_busy = [card(0, 3476), card(1, 17197)];
         let tries = attempts(&desk_and_busy, "1", 186);
         assert_eq!(tries[0], ("0".to_string(), Plan { mode: HYBRID, lines: 128 }), "the full pick has no plan");
@@ -3048,14 +3064,15 @@ mod tests {
     /// nvidia-smi's CSV into the picker's options; junk is skipped.
     #[test]
     fn the_gpu_list_parses() {
-        let out = "0, NVIDIA RTX PRO 4000 Blackwell, 24576, 1024\n1, NVIDIA RTX PRO 4000 Blackwell, 24576, 20480\n";
+        let out = "0, NVIDIA RTX PRO 4000 Blackwell, 24576, 1024, Yes, Enabled\n1, NVIDIA RTX PRO 4000 Blackwell, 24576, 20480, No, Disabled\n";
         let gpus = parse_nvidia_smi(out);
         assert_eq!(gpus.len(), 2);
         assert_eq!(gpus[0].index, 0);
         assert_eq!(gpus[1].name, "NVIDIA RTX PRO 4000 Blackwell");
         assert_eq!(gpus[1].used_mib, 20480);
         assert!(parse_nvidia_smi("garbage\n\n0, only, three").is_empty());
-        assert_eq!(gpu_label(&gpus[0]), "GPU 0 · NVIDIA RTX PRO 4000 Blackwell · 23.0 GB free");
+        assert_eq!(gpu_label(&gpus[0]), "GPU 0 · RTX PRO 4000 Blackwell · 23.0 GB free · display");
+        assert_eq!(gpu_label(&gpus[1]), "GPU 1 · RTX PRO 4000 Blackwell · 4.0 GB free");
     }
 
     /// The download card's words: sizes, rate, ETA.
@@ -3465,8 +3482,8 @@ mod tests {
         let mut t = TestCells::new();
         let h = t.seeded::<Chat>(json!({}));
         let gpus = vec![
-            Gpu { index: 0, name: "A".into(), total_mib: 24576, used_mib: 0 },
-            Gpu { index: 1, name: "B".into(), total_mib: 24576, used_mib: 0 },
+            Gpu { index: 0, name: "A".into(), total_mib: 24576, used_mib: 0, display: false },
+            Gpu { index: 1, name: "B".into(), total_mib: 24576, used_mib: 0, display: false },
         ];
         h.gpus_found(gpus.clone()).unwrap();
         assert_eq!(h.state().gpu, "0", "equally free: the first card");
@@ -3474,6 +3491,13 @@ mod tests {
         desktop[0].used_mib = 3000;
         h.gpus_found(desktop).unwrap();
         assert_eq!(h.state().gpu, "1", "no pick yet: the freest card is taken");
+        let mut screen = gpus.clone();
+        (screen[0].display, screen[1].used_mib) = (true, 1200);
+        h.gpus_found(screen.clone()).unwrap();
+        assert_eq!(h.state().gpu, "1", "a little less free, but no desktop on it");
+        screen[1].used_mib = 9000;
+        h.gpus_found(screen).unwrap();
+        assert_eq!(h.state().gpu, "0", "only the display's card holds the whole model");
         h.pick_gpu("0".into()).unwrap();
         h.gpus_found(gpus.clone()).unwrap();
         assert_eq!(h.state().gpu, "0", "the person's pick is kept");

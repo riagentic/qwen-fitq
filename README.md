@@ -6,7 +6,8 @@ drafter, on an NVIDIA Blackwell GPU. Start the app and chat; nothing else to set
 What it does on its own:
 
 - downloads the model and the drafter on first start (40 GB, resumable, SHA-256 checked),
-- picks the GPU with the most free memory (you can pick another; a full pick is passed over),
+- picks the GPU with room for the whole model, one without a display if it can (you can pick another; a full
+  pick is passed over),
 - runs **GPU-only** when a card has about 22 GB free (the fastest), else **hybrid**: the experts used
   most on the card, the rest in host memory (about 16 GB of GPU, 32 GB of RAM or more). The window
   shows the mode and the GPU memory and RAM the engine holds,
