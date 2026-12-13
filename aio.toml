@@ -13,7 +13,7 @@ dir = "ltr"             # ltr | rtl | auto: the page's direction, never guessed 
 keep = "90d"            # how long the event log keeps every step
 
 [capabilities]
-network = ["huggingface.co", "*.huggingface.co", "*.hf.co"] # the model plan's home and its CDN
+network = ["huggingface.co", "*.huggingface.co", "*.hf.co", "github.com", "*.githubusercontent.com"] # the model's home, the engine's, and their CDNs
 
 [ui]
 theme = "full"          # aio::theme!(): plain elements styled too; "tokens": the kit's alone (a port's own CSS)

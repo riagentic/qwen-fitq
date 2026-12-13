@@ -59,6 +59,9 @@ pub struct Gpu {
     /// Absent in a list saved before it was asked for.
     #[serde(default)]
     pub display: bool,
+    /// Why the engine cannot run on it; empty when it can.
+    #[serde(default)]
+    pub problem: String,
 }
 
 /// A FITQ pack the search found on this computer: its folder, the size of
@@ -123,17 +126,27 @@ fn recent(history: &[Message]) -> &[Message] {
     &history[start..]
 }
 
-/// The model plan: every file the engine needs, in download order — the
+/// Where a file of the plan goes: the model pack's folder, the drafter's,
+/// or the engine's own place.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    Pack,
+    Drafter,
+    Engine,
+}
+
+/// The plan: every file a chat needs, in download order — the engine, the
 /// small pack files, then the drafter, then the 40 GB pack last, so a
-/// cancel near the end costs the least. Sizes and SHA-256s are pinned by
-/// the recipe's ENGINE_PIN.json; a file whose size matches is trusted,
-/// one this run downloads is hashed before the engine may use it.
+/// cancel near the end costs the least. The model's sizes and SHA-256s are
+/// pinned by the recipe's ENGINE_PIN.json; a file whose size matches is
+/// trusted, one this run downloads is hashed before the engine may use it.
+/// The engine is a program: it is hashed whenever it is put in place.
 struct Asset {
     repo: &'static str,
     name: &'static str,
     bytes: u64,
     sha: &'static str,
-    pack: bool,
+    to: Place,
 }
 
 impl Asset {
@@ -148,38 +161,45 @@ const DRAFT_NAME: &str = "Qwen4-35B-A3B-DFlash2-FITQ-6.00bpw";
 const PACK_BYTES: u64 = 39_960_516_608;
 const PACK_SHA: &str = "1197886db8cc168643509cd2ab92762ff9b76936d09a872a943ed1a69244b796";
 const ENGINE_NAME: &str = "tensorfold-native";
+/// The engine's commit in aktor-lab/TensorFold: the release it is fetched
+/// from and its folder here, so a newer app fetches its own.
+const ENGINE_ID: &str = "1b61bf0da";
+const ENGINE_REPO: &str = "https://github.com/riagentic/qwen-fitq/releases/download/engine-1b61bf0da";
+const ENGINE_BYTES: u64 = 107_601_800;
+const ENGINE_SHA: &str = "f4c510cf36eeb475d5490d282a312c996c6336b6a30bef962a28daec105366dd";
 const PACK_REPO: &str = "https://huggingface.co/aktor-lab/Qwen4-35B-A3B-FITQ-4.00bpw/resolve/main";
 const DRAFT_REPO: &str = "https://huggingface.co/aktor-lab/Qwen4-35B-A3B-DFlash2-FITQ-6.00bpw/resolve/main";
 
 fn plan() -> Vec<Asset> {
     vec![
-        Asset { repo: PACK_REPO, name: "config.json", bytes: 3_831, sha: "", pack: true },
-        Asset { repo: PACK_REPO, name: "tokenizer.json", bytes: 13_305_274, sha: "", pack: true },
-        Asset { repo: PACK_REPO, name: "chat_template.jinja", bytes: 11_897, sha: "", pack: true },
-        Asset { repo: PACK_REPO, name: "tokenizer_config.json", bytes: 7_334, sha: "", pack: true },
-        Asset { repo: PACK_REPO, name: "model.fitq.sha256", bytes: 77, sha: "", pack: true },
+        Asset { repo: ENGINE_REPO, name: "tensorfold-native-linux-x64", bytes: ENGINE_BYTES, sha: ENGINE_SHA, to: Place::Engine },
+        Asset { repo: PACK_REPO, name: "config.json", bytes: 3_831, sha: "", to: Place::Pack },
+        Asset { repo: PACK_REPO, name: "tokenizer.json", bytes: 13_305_274, sha: "", to: Place::Pack },
+        Asset { repo: PACK_REPO, name: "chat_template.jinja", bytes: 11_897, sha: "", to: Place::Pack },
+        Asset { repo: PACK_REPO, name: "tokenizer_config.json", bytes: 7_334, sha: "", to: Place::Pack },
+        Asset { repo: PACK_REPO, name: "model.fitq.sha256", bytes: 77, sha: "", to: Place::Pack },
         // The engine refuses a pack whose meta.source_files siblings are
         // absent beside the weights (only fitq_stats.json may be absent):
         // every one of them ships with the pack.
-        Asset { repo: PACK_REPO, name: "LICENSE", bytes: 11_544, sha: "", pack: true },
-        Asset { repo: PACK_REPO, name: "encoding_qwen4.py", bytes: 32_745, sha: "", pack: true },
-        Asset { repo: PACK_REPO, name: "generation_config.json", bytes: 201, sha: "", pack: true },
-        Asset { repo: PACK_REPO, name: "preprocessor_config.json", bytes: 476, sha: "", pack: true },
-        Asset { repo: PACK_REPO, name: "processing_qwen4.py", bytes: 31_336, sha: "", pack: true },
-        Asset { repo: PACK_REPO, name: "processor_config.json", bytes: 132, sha: "", pack: true },
-        Asset { repo: PACK_REPO, name: "qwen4_detector.py", bytes: 7_781, sha: "", pack: true },
-        Asset { repo: PACK_REPO, name: "tiktoken.model", bytes: 4_827_458, sha: "", pack: true },
-        Asset { repo: PACK_REPO, name: "tokenization_qwen4.py", bytes: 14_766, sha: "", pack: true },
-        Asset { repo: PACK_REPO, name: "video_preprocessor_config.json", bytes: 471, sha: "", pack: true },
-        Asset { repo: DRAFT_REPO, name: "config.json", bytes: 2_072, sha: "", pack: false },
-        Asset { repo: DRAFT_REPO, name: "drafter.fitq.sha256", bytes: 79, sha: "", pack: false },
-        Asset { repo: DRAFT_REPO, name: "drafter.fitq", bytes: 455_691_840, sha: "47406efe770a3b00ac54301d9919763f670ae1b4f572ed1419ec26e3cd39e9b2", pack: false },
-        Asset { repo: PACK_REPO, name: "model.fitq", bytes: 39_960_516_608, sha: "1197886db8cc168643509cd2ab92762ff9b76936d09a872a943ed1a69244b796", pack: true },
+        Asset { repo: PACK_REPO, name: "LICENSE", bytes: 11_544, sha: "", to: Place::Pack },
+        Asset { repo: PACK_REPO, name: "encoding_qwen4.py", bytes: 32_745, sha: "", to: Place::Pack },
+        Asset { repo: PACK_REPO, name: "generation_config.json", bytes: 201, sha: "", to: Place::Pack },
+        Asset { repo: PACK_REPO, name: "preprocessor_config.json", bytes: 476, sha: "", to: Place::Pack },
+        Asset { repo: PACK_REPO, name: "processing_qwen4.py", bytes: 31_336, sha: "", to: Place::Pack },
+        Asset { repo: PACK_REPO, name: "processor_config.json", bytes: 132, sha: "", to: Place::Pack },
+        Asset { repo: PACK_REPO, name: "qwen4_detector.py", bytes: 7_781, sha: "", to: Place::Pack },
+        Asset { repo: PACK_REPO, name: "tiktoken.model", bytes: 4_827_458, sha: "", to: Place::Pack },
+        Asset { repo: PACK_REPO, name: "tokenization_qwen4.py", bytes: 14_766, sha: "", to: Place::Pack },
+        Asset { repo: PACK_REPO, name: "video_preprocessor_config.json", bytes: 471, sha: "", to: Place::Pack },
+        Asset { repo: DRAFT_REPO, name: "config.json", bytes: 2_072, sha: "", to: Place::Drafter },
+        Asset { repo: DRAFT_REPO, name: "drafter.fitq.sha256", bytes: 79, sha: "", to: Place::Drafter },
+        Asset { repo: DRAFT_REPO, name: "drafter.fitq", bytes: 455_691_840, sha: "47406efe770a3b00ac54301d9919763f670ae1b4f572ed1419ec26e3cd39e9b2", to: Place::Drafter },
+        Asset { repo: PACK_REPO, name: "model.fitq", bytes: 39_960_516_608, sha: "1197886db8cc168643509cd2ab92762ff9b76936d09a872a943ed1a69244b796", to: Place::Pack },
     ]
 }
 
 /// Every byte of the plan: the progress bar's whole.
-const DL_TOTAL: u64 = 40_434_465_922;
+const DL_TOTAL: u64 = 40_434_465_922 + ENGINE_BYTES;
 
 /// What the app keeps. Coalesced: each keystroke, each streamed chunk and
 /// each download tick shows at once, and the writes land within 100 ms.
@@ -283,6 +303,7 @@ pub struct Chat {
 /// environment variable, the defaults the FITQ recipes use. Resolved
 /// inside effects (methods never touch the world). The GPU comes from
 /// the window's picker, not from an environment variable.
+#[derive(Clone)]
 struct EngineCfg {
     bin: String,
     model: String,
@@ -320,6 +341,27 @@ fn packs_home() -> std::path::PathBuf {
     if shared.is_dir() { shared.to_path_buf() } else { aio::paths::xdg_data_home().join("fitq") }
 }
 
+/// The engine's own place, where the download puts it.
+fn engine_home() -> String {
+    aio::paths::xdg_data_home().join("fitq/engine").join(ENGINE_ID).join(ENGINE_NAME).display().to_string()
+}
+
+fn engine_part(bin: &str) -> std::path::PathBuf {
+    format!("{bin}.part").into()
+}
+
+/// A downloaded engine, its hash proved, becomes the program that runs.
+fn install_engine(bin: &str) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let part = engine_part(bin);
+    if !part.is_file() {
+        return Ok(());
+    }
+    std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755))
+        .and_then(|()| std::fs::rename(&part, bin))
+        .map_err(|e| format!("{bin}: {e}"))
+}
+
 /// The packs the model picker offers: what is in `home` now, then the
 /// `known` finds of an earlier search whose weights are still there. No
 /// search of the computer: one folder is read. Blocking.
@@ -340,9 +382,8 @@ impl EngineCfg {
     fn of(dir: &str, own: bool, bin: &str) -> Self {
         let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
         let some = |v: &str| (!v.is_empty()).then(|| v.to_string());
-        let bin = env("QWEN_FITQ_ENGINE_BIN").or(some(bin)).unwrap_or_else(|| {
-            aio::paths::xdg_data_home().join("fitq/engine").join(ENGINE_NAME).display().to_string()
-        });
+        let there = |b: &String| std::path::Path::new(b).is_file();
+        let bin = env("QWEN_FITQ_ENGINE_BIN").or(some(bin).filter(there)).unwrap_or_else(engine_home);
         let home = packs_home();
         let env_model = env("QWEN_FITQ_MODEL_DIR");
         let own_pack = env_model.is_some() || (!dir.is_empty() && own);
@@ -359,6 +400,26 @@ impl EngineCfg {
             model_id: env("QWEN_FITQ_MODEL_ID").unwrap_or_else(|| folder_name(&model)),
             own_pack,
             model,
+        }
+    }
+
+    /// Where a file of the plan is kept. The engine's until it is proved:
+    /// beside its place, under another name, so a half one never starts.
+    fn file(&self, a: &Asset) -> std::path::PathBuf {
+        match a.to {
+            Place::Pack => std::path::Path::new(&self.model).join(a.name),
+            Place::Drafter => std::path::Path::new(&self.drafter).join(a.name),
+            Place::Engine => engine_part(&self.bin),
+        }
+    }
+
+    /// Whether the plan fetches it here: not into the person's own pack,
+    /// nor an engine that is there or that they named themselves.
+    fn fetches(&self, a: &Asset) -> bool {
+        match a.to {
+            Place::Pack => !self.own_pack,
+            Place::Drafter => true,
+            Place::Engine => self.bin == engine_home() && !std::path::Path::new(&self.bin).is_file(),
         }
     }
 
@@ -565,12 +626,13 @@ fn plans(free_mib: u64, ram_gib: u64) -> Vec<Plan> {
     plans
 }
 
-/// How good a card is when the app chooses: room for the whole model first,
+/// How good a card is when the app chooses: one the engine runs on at all,
+/// then room for the whole model,
 /// then no display (a model on the desktop's card makes the desktop stall),
 /// then the most free memory.
-fn card_rank(g: &Gpu) -> (bool, bool, u64) {
+fn card_rank(g: &Gpu) -> (bool, bool, bool, u64) {
     let free = g.total_mib.saturating_sub(g.used_mib);
-    (free >= GPU_ONLY_FREE_MIB, !g.display, free)
+    (g.problem.is_empty(), free >= GPU_ONLY_FREE_MIB, !g.display, free)
 }
 
 /// Every try, in order: the picked card's plans first, then the other
@@ -580,7 +642,7 @@ fn card_rank(g: &Gpu) -> (bool, bool, u64) {
 /// its one try: the engine says why not.
 fn attempts(gpus: &[Gpu], picked: &str, ram_gib: u64) -> Vec<(String, Plan)> {
     let free = |g: &Gpu| g.total_mib.saturating_sub(g.used_mib);
-    let mut cards: Vec<&Gpu> = gpus.iter().collect();
+    let mut cards: Vec<&Gpu> = gpus.iter().filter(|g| g.problem.is_empty()).collect();
     cards.sort_by_key(|g| (g.index.to_string() != picked, std::cmp::Reverse(card_rank(g))));
     let tries: Vec<(String, Plan)> = cards
         .iter()
@@ -597,7 +659,7 @@ fn attempts(gpus: &[Gpu], picked: &str, ram_gib: u64) -> Vec<(String, Plan)> {
 /// the engine is already GPU-only, or no card has the room.
 fn faster_card(mode: &str, gpus: &[Gpu]) -> Option<u32> {
     let free = |g: &&Gpu| g.total_mib.saturating_sub(g.used_mib);
-    gpus.iter().filter(|g| mode == HYBRID && free(g) >= GPU_ONLY_FREE_MIB).max_by_key(|g| card_rank(g)).map(|g| g.index)
+    gpus.iter().filter(|g| mode == HYBRID && g.problem.is_empty() && free(g) >= GPU_ONLY_FREE_MIB).max_by_key(|g| card_rank(g)).map(|g| g.index)
 }
 
 /// What a search of this computer found.
@@ -709,11 +771,8 @@ fn in_place(cfg: &EngineCfg) -> (bool, bool, u64, u64) {
     let model = pack_file(dir).map(size).is_some_and(|n| cfg.own_pack || n == PACK_BYTES);
     let need = plan()
         .iter()
-        .filter(|a| !(cfg.own_pack && a.pack))
-        .map(|a| {
-            let at = std::path::Path::new(if a.pack { &cfg.model } else { &cfg.drafter }).join(a.name);
-            a.bytes.saturating_sub(size(at))
-        })
+        .filter(|a| cfg.fetches(a))
+        .map(|a| a.bytes.saturating_sub(size(cfg.file(a))))
         .sum();
     (model, std::path::Path::new(&cfg.bin).is_file(), need, disk_free(dir))
 }
@@ -729,11 +788,9 @@ fn port_free(host: &str, port: u16) -> bool {
     })
 }
 
-/// How to get the engine, said where it is missing.
+/// Said when the person named an engine that is not there.
 fn engine_missing_text(bin: &str) -> String {
-    format!(
-        "The engine is not at {bin}. Build it once: clone github.com/aktor-lab/Qwen4-TensorFold-FITQ and run ./scripts/install.sh there. Then press Start: the search finds it."
-    )
+    format!("QWEN_FITQ_ENGINE_BIN names {bin}, and no engine is there. Unset it, and the app fetches its own.")
 }
 
 /// The engine's GPU memory in MiB, from nvidia-smi's per-process CSV
@@ -832,6 +889,34 @@ fn no_room_text(gpus: &[Gpu]) -> String {
 /// nvidia-smi's CSV into GPUs: "0, NVIDIA RTX PRO 4000 Blackwell, 24576, 1024".
 /// Pure; a line that does not parse is skipped, and no GPU at all is an
 /// empty list (the picker stays hidden, the engine keeps its default).
+/// Why the engine cannot run on a card: its generation (Blackwell is
+/// compute capability 12.0, the one the engine is built for), its driver
+/// (CUDA 13 came with 580), its memory. What nvidia-smi did not say is no
+/// reason against it.
+fn card_problem(total_mib: u64, cap: &str, driver: &str) -> &'static str {
+    let major = driver.split('.').next().and_then(|v| v.parse::<u32>().ok());
+    if cap.parse::<f32>().is_ok() && cap != "12.0" {
+        "it is not a Blackwell card (RTX 50 series or RTX PRO Blackwell)"
+    } else if major.is_some_and(|v| v < 580) {
+        "its NVIDIA driver is too old: update it to 580 or newer"
+    } else if total_mib < HYBRID_FREE_MIB {
+        "it has less than 16 GB of memory"
+    } else {
+        ""
+    }
+}
+
+/// What to say when no card here can run the engine; nothing when one can.
+fn no_card_text(gpus: &[Gpu]) -> Option<String> {
+    if gpus.is_empty() {
+        return Some("No NVIDIA card was found. The model needs a Blackwell card (RTX 50 series or RTX PRO Blackwell) with 16 GB or more, and its driver, 580 or newer.".into());
+    }
+    if gpus.iter().any(|g| g.problem.is_empty()) {
+        return None;
+    }
+    Some(gpus.iter().map(|g| format!("The model cannot run on the {}: {}.", g.name, g.problem)).collect::<Vec<_>>().join(" "))
+}
+
 fn parse_nvidia_smi(out: &str) -> Vec<Gpu> {
     out.lines()
         .filter_map(|line| {
@@ -839,12 +924,14 @@ fn parse_nvidia_smi(out: &str) -> Vec<Gpu> {
             if f.len() < 4 {
                 return None;
             }
+            let total_mib = f[2].parse().ok()?;
             Some(Gpu {
                 index: f[0].parse().ok()?,
                 name: f[1].into(),
-                total_mib: f[2].parse().ok()?,
+                total_mib,
                 used_mib: f[3].parse().ok()?,
                 display: f.get(4).is_some_and(|v| *v == "Yes") || f.get(5).is_some_and(|v| *v == "Enabled"),
+                problem: card_problem(total_mib, f.get(6).copied().unwrap_or(""), f.get(7).copied().unwrap_or("")).into(),
             })
         })
         .collect()
@@ -868,7 +955,7 @@ async fn engine_gone(pid: u32) {
 /// The machine's GPUs, one question to nvidia-smi. Blocking.
 fn query_gpus() -> Vec<Gpu> {
     match std::process::Command::new("nvidia-smi")
-        .args(["--query-gpu=index,name,memory.total,memory.used,display_attached,display_active", "--format=csv,noheader,nounits"])
+        .args(["--query-gpu=index,name,memory.total,memory.used,display_attached,display_active,compute_cap,driver_version", "--format=csv,noheader,nounits"])
         .output()
     {
         Ok(o) if o.status.success() => parse_nvidia_smi(&String::from_utf8_lossy(&o.stdout)),
@@ -918,7 +1005,7 @@ fn eta_text(remaining: u64, rate: f64) -> String {
     }
 }
 
-/// The download card's line: "12.00 GB of 40.43 GB · 8.0 MB/s · ~1 h left".
+/// The download card's line: "12.00 GB of 40.54 GB · 8.0 MB/s · ~1 h left".
 fn progress_line(got: u64, rate: f64) -> String {
     let mut s = format!("{} of {}", human_bytes(got), human_bytes(DL_TOTAL));
     if rate > 0.0 {
@@ -1130,36 +1217,40 @@ fn fetch_one(
 /// size, fetch what is missing (resuming; three stalls in a row end it), and report the
 /// freshly downloaded files for hashing. Cancelling leaves the partial
 /// file: the next run picks up where this one stopped. Blocking.
-fn run_plan(
-    model_dir: &str,
-    draft_dir: &str,
-    own_pack: bool,
-    epoch: u64,
-    h: &aio::Handle<Chat>,
-) -> Result<PlanDone, String> {
-    let cfg = aio::ureq::Agent::config_builder()
+fn run_plan(cfg: &EngineCfg, epoch: u64, h: &aio::Handle<Chat>) -> Result<PlanDone, String> {
+    let http = aio::ureq::Agent::config_builder()
         .timeout_global(None)
         .timeout_per_read(Some(Duration::from_secs(120)))
         .build();
-    let agent = aio::capabilities::agent("qwen-fitq", cfg);
+    let agent = aio::capabilities::agent("qwen-fitq", http);
     let mut done_bytes = 0u64;
     let mut fresh: Vec<Fresh> = vec![];
     let mut fetching = false;
     // The user's own pack is taken as it stands: it must be there, and
     // only the drafter is the plan's to fetch.
-    if own_pack && pack_file(std::path::Path::new(model_dir)).is_none() {
+    if cfg.own_pack && pack_file(std::path::Path::new(&cfg.model)).is_none() {
+        let model_dir = &cfg.model;
         return Err(format!("no .fitq pack in {model_dir} (QWEN_FITQ_MODEL_DIR): name a folder with one, or unset it for the official pack"));
     }
-    for a in plan().iter().filter(|a| !(own_pack && a.pack)) {
+    for a in &plan() {
         if PREP_GEN.load(Ordering::Relaxed) != epoch {
             return Ok(PlanDone::Cancelled);
         }
-        let dir = std::path::Path::new(if a.pack { model_dir } else { draft_dir });
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let path = dir.join(a.name);
+        if !cfg.fetches(a) {
+            done_bytes += a.bytes; // theirs: the bar counts it as there
+            continue;
+        }
+        let path = cfg.file(a);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
         let existing = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         if existing == a.bytes {
             done_bytes += a.bytes;
+            if a.to == Place::Engine {
+                fresh.push((a.name.to_string(), path, a.sha.to_string()));
+                continue;
+            }
             if fetching {
                 _ = h.dl_tick(a.name.to_string(), done_bytes, 0.0);
             }
@@ -1418,10 +1509,9 @@ impl Chat {
     }
 
     /// Goes on when nothing is left to ask; else the window shows `ask`.
-    /// A model on its way (the download allowed) is as good as there; an
-    /// engine is not downloaded, so without one there is always a word.
+    /// What is on its way (the download allowed) is as good as there.
     fn go(&mut self, cx: &Cx, ask: &str) {
-        if (self.has_model || self.dl_allowed) && self.has_engine {
+        if self.dl_allowed || (self.has_model && self.has_engine) {
             self.setup = String::new();
             self.boot_prepare(cx);
         } else {
@@ -1637,10 +1727,8 @@ impl Chat {
             // A beat for a cancelled downloader to let go of its file.
             aio::time::sleep(Duration::from_millis(120)).await;
             engine_gone(ENGINE_PID.load(Ordering::Relaxed)).await;
-            let (model_dir, draft_dir, own_pack) = (cfg.model.clone(), cfg.drafter.clone(), cfg.own_pack);
-            let h_dl = h.clone();
-            let planned =
-                aio::rt().spawn_blocking(move || run_plan(&model_dir, &draft_dir, own_pack, epoch, &h_dl)).await;
+            let (want, h_dl) = (cfg.clone(), h.clone());
+            let planned = aio::rt().spawn_blocking(move || run_plan(&want, epoch, &h_dl)).await;
             let fresh = match planned {
                 Ok(Ok(PlanDone::Complete(f))) => f,
                 Ok(Ok(PlanDone::Cancelled)) => {
@@ -1673,6 +1761,10 @@ impl Chat {
                         return;
                     }
                 }
+            }
+            if let Err(msg) = install_engine(&cfg.bin) {
+                _ = h.prepare_failed(msg);
+                return;
             }
             _ = h.model_present();
             // ---- the engine, on the GPU the window picked ----
@@ -1711,10 +1803,8 @@ impl Chat {
             // else hybrid — the plans in order, each tried until one serves.
             let ram_gib = meminfo_gib(&meminfo, "MemTotal:").unwrap_or(u64::MAX);
             let list = aio::rt().spawn_blocking(query_gpus).await.unwrap_or_default();
-            if list.is_empty() {
-                _ = h.engine_failed(
-                    "No NVIDIA GPU was found (nvidia-smi lists none). This app needs an NVIDIA card with about 16 GB of memory or more, and its driver.".to_string(),
-                );
+            if let Some(why) = no_card_text(&list) {
+                _ = h.engine_failed(why);
                 return;
             }
             let plans = attempts(&list, &gpu, ram_gib);
@@ -2429,6 +2519,16 @@ fn SpeedBar() -> View {
     }
 }
 
+/// No card here runs the model: said where the download is offered.
+#[component]
+fn NoCard(text: Option<String>) -> View {
+    rsx! {
+        if let Some(why) = text {
+            Alert { tone: Tone::Error, title: "This computer's card cannot run it", "data-t": "no-card", "{why}" }
+        }
+    }
+}
+
 /// Room kept free beyond the download itself.
 const DISK_SPARE: u64 = 2 << 30;
 
@@ -2450,19 +2550,28 @@ fn Setup() -> View {
     let searching = memo(move || setup.with(|s| s == SETUP_SEARCHING));
     let pick = memo(move || setup.with(|s| s == SETUP_PICK));
     let missing = memo(move || setup.with(|s| s == SETUP_MISSING));
-    let short = memo(move || free.get() < need.get() + DISK_SPARE);
+    let gpus = part(|c| &c.gpus);
+    // Said before 40 GB are fetched for nothing, not after.
+    let no_card = memo(move || gpus.with(|g| no_card_text(g)));
+    let short = memo(move || free.get() < need.get() + DISK_SPARE || no_card.with(|n| n.is_some()));
     // A folder the environment names is the person's own pack: never downloaded into.
-    let can_download = memo(move || !has_model.get() && need.get() > 0 && std::env::var_os("QWEN_FITQ_MODEL_DIR").is_none());
+    let named = |what: &str| std::env::var_os(what).is_some();
+    let can_download = memo(move || {
+        need.get() > 0
+            && (has_model.get() || !named("QWEN_FITQ_MODEL_DIR"))
+            && (has_engine.get() || !named("QWEN_FITQ_ENGINE_BIN"))
+    });
     let wants = memo(move || match (has_model.get(), has_engine.get()) {
-        (false, false) => "It needs two things that are not here yet: the Qwen4 model (about 40 GB) and the engine that runs it.",
+        (false, false) => "It needs the Qwen4 model (about 40 GB) and the engine that runs it. Neither is in its folder yet.",
         (false, true) => "It needs the Qwen4 model (about 40 GB), which is not in its folder yet.",
-        _ => "The model is here. The engine that runs it is not.",
+        _ => "The model is here. Only the engine that runs it is missing.",
     });
     rsx! {
         if ask.get() {
             section { class: "card setup", "data-t": "setup-ask",
                 h2 { "Welcome to Qwen FITQ" }
                 p { "{wants.get()}" }
+                NoCard { text: no_card.get() }
                 p { class: "note", "Already on this computer? The search finds it. It looks at file names and sizes in your home folder, /opt and attached drives. Nothing leaves this computer." }
                 div { class: "setup-actions",
                     Button { "data-t": "ask-search", variant: Variant::Primary, onclick: move |_| _ = act!(search()), "Search this computer" }
@@ -2505,15 +2614,16 @@ fn Setup() -> View {
                     p { "QWEN_FITQ_MODEL_DIR names {target.get()}, and no FITQ pack is there. Name a folder with one, or unset it for the official pack." }
                 }
                 if can_download.get() {
-                    h2 { "No model found on this computer" }
-                    p { "Download the official pack: {human_bytes(need.get())} into {target.get()}. {human_bytes(free.get())} are free there. A download that stops goes on where it was." }
-                    if short.get() {
+                    h2 { if has_model.get() { "No engine found on this computer" } else { "No model found on this computer" } }
+                    p { "Download what is missing: {human_bytes(need.get())}. {human_bytes(free.get())} are free. A download that stops goes on where it was." }
+                    NoCard { text: no_card.get() }
+                    if short.get() && no_card.with(|n| n.is_none()) {
                         Alert { tone: Tone::Error, title: "Not enough disk space", "data-t": "disk-short",
                             "Free some space, or set QWEN_FITQ_MODEL_DIR to a folder on a larger disk." }
                     }
                 }
-                if !has_engine.get() {
-                    h2 { "The engine is not installed" }
+                if !has_engine.get() && !can_download.get() {
+                    h2 { "No engine there" }
                     p { "data-t": "engine-missing", "{engine_missing_text(&engine_at.get())}" }
                 }
                 div { class: "setup-actions",
@@ -2998,7 +3108,7 @@ mod tests {
     /// there. Never while GPU-only, never with no room.
     #[test]
     fn the_faster_card_is_offered_to_a_hybrid_engine() {
-        let gpu = |index, used_mib| Gpu { index, name: "x".into(), total_mib: 24_467, used_mib, display: false };
+        let gpu = |index, used_mib| Gpu { index, name: "x".into(), total_mib: 24_467, used_mib, display: false, problem: String::new() };
         let cards = [gpu(0, 19_000), gpu(1, 400)];
         assert_eq!(faster_card(HYBRID, &cards), Some(1));
         assert_eq!(faster_card(GPU_ONLY, &cards), None);
@@ -3019,7 +3129,7 @@ mod tests {
 
         // The cards in order: the pick first, then the freest; a full pick
         // is passed over for the card beside it.
-        let card = |index, used_mib| Gpu { index, name: "A".into(), total_mib: 24467, used_mib, display: false };
+        let card = |index, used_mib| Gpu { index, name: "A".into(), total_mib: 24467, used_mib, display: false, problem: String::new() };
         let desk_and_busy = [card(0, 3476), card(1, 17197)];
         let tries = attempts(&desk_and_busy, "1", 186);
         assert_eq!(tries[0], ("0".to_string(), Plan { mode: HYBRID, lines: 128 }), "the full pick has no plan");
@@ -3091,14 +3201,15 @@ mod tests {
         let model = plan.iter().find(|a| a.name == "model.fitq").unwrap();
         assert_eq!(model.bytes, 39_960_516_608);
         assert_eq!(model.sha, "1197886db8cc168643509cd2ab92762ff9b76936d09a872a943ed1a69244b796");
-        assert!(model.pack);
+        assert!(model.to == Place::Pack);
         let drafter = plan.iter().find(|a| a.name == "drafter.fitq").unwrap();
         assert_eq!(drafter.bytes, 455_691_840);
         assert_eq!(drafter.sha, "47406efe770a3b00ac54301d9919763f670ae1b4f572ed1419ec26e3cd39e9b2");
-        assert!(!drafter.pack);
+        assert!(drafter.to == Place::Drafter);
         assert_eq!(plan.last().unwrap().name, "model.fitq", "the 40 GB comes last");
-        assert!(plan[0].url().starts_with("https://huggingface.co/aktor-lab/"));
-        assert!(plan[0].url().ends_with("/config.json"));
+        assert!(model.url().starts_with("https://huggingface.co/aktor-lab/"));
+        assert!(plan[0].to == Place::Engine && plan[0].url().ends_with("/engine-1b61bf0da/tensorfold-native-linux-x64"));
+        assert!(plan[0].url().contains(ENGINE_ID) && plan[0].sha.len() == 64, "a program is never run unproved");
         // The engine's meta.source_files siblings: every one must ship
         // beside the weights, or the engine refuses the pack at load.
         for name in ["LICENSE", "encoding_qwen4.py", "generation_config.json",
@@ -3107,6 +3218,26 @@ mod tests {
             "video_preprocessor_config.json"] {
             assert!(plan.iter().any(|a| a.name == name), "{name} ships beside the weights");
         }
+    }
+
+    /// A fetched engine waits under another name, and is a program in its
+    /// place only once it is put there; one the person named is left alone.
+    #[test]
+    fn the_engine_is_put_in_place_once_proved() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("qwen-fitq-engine-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join(ENGINE_NAME).display().to_string();
+        assert_eq!(install_engine(&bin), Ok(()), "nothing fetched: nothing to do");
+        std::fs::write(engine_part(&bin), b"engine").unwrap();
+        assert!(!std::path::Path::new(&bin).exists());
+        assert_eq!(install_engine(&bin), Ok(()));
+        assert!(!engine_part(&bin).exists());
+        assert_eq!(std::fs::metadata(&bin).unwrap().permissions().mode() & 0o777, 0o755);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let own = EngineCfg { bin: "/named/by/hand".into(), ..EngineCfg::of("", false, "") };
+        assert!(!own.fetches(&plan()[0]));
     }
 
     /// nvidia-smi's CSV into the picker's options; junk is skipped.
@@ -3118,6 +3249,20 @@ mod tests {
         assert_eq!(gpus[0].index, 0);
         assert_eq!(gpus[1].name, "NVIDIA RTX PRO 4000 Blackwell");
         assert_eq!(gpus[1].used_mib, 20480);
+        assert_eq!(no_card_text(&gpus), None, "what nvidia-smi does not say is no reason against a card");
+        let card = |rest: &str| parse_nvidia_smi(&format!("0, NVIDIA GeForce RTX X, {rest}"));
+        assert_eq!(no_card_text(&card("16303, 10, Yes, Enabled, 12.0, 595.112.07")), None);
+        for (rest, why) in [
+            ("24564, 10, Yes, Enabled, 8.9, 595.112.07", "not a Blackwell card"),
+            ("16303, 10, Yes, Enabled, 12.0, 570.10", "driver is too old"),
+            ("8151, 10, Yes, Enabled, 12.0, 595.112.07", "less than 16 GB"),
+        ] {
+            assert!(no_card_text(&card(rest)).unwrap().contains(why), "{why}");
+        }
+        assert!(no_card_text(&[]).unwrap().contains("No NVIDIA card"));
+        let two = parse_nvidia_smi("0, old, 24564, 10, No, Disabled, 8.9, 595.1\n1, new, 24467, 900, Yes, Enabled, 12.0, 595.1\n");
+        assert_eq!(no_card_text(&two), None, "one that can is enough");
+        assert_eq!(attempts(&two, "0", 186)[0].0, "1", "the old card is never tried");
         assert!(parse_nvidia_smi("garbage\n\n0, only, three").is_empty());
         assert_eq!(gpu_label(&gpus[0]), "GPU 0 · RTX PRO 4000 Blackwell · 23.0 GB free · display");
         assert_eq!(gpu_label(&gpus[1]), "GPU 1 · RTX PRO 4000 Blackwell · 4.0 GB free");
@@ -3128,17 +3273,17 @@ mod tests {
     fn the_download_words_read() {
         assert_eq!(human_bytes(999), "999 B");
         assert_eq!(human_bytes(13_305_274), "13.3 MB");
-        assert_eq!(human_bytes(DL_TOTAL), "40.43 GB");
+        assert_eq!(human_bytes(DL_TOTAL), "40.54 GB");
         assert_eq!(rate_text(8_400_000.0), "8.4 MB/s");
         assert_eq!(eta_text(20_000_000_000, 8_000_000.0), "~42 min");
         assert_eq!(eta_text(30_000_000_000, 8_000_000.0), "~1.0 h");
         assert_eq!(eta_text(1_000_000, 8_000_000.0), "under a minute");
         assert_eq!(eta_text(1_000_000, 0.0), "");
         let line = progress_line(20_000_000_000, 8_000_000.0);
-        assert!(line.contains("20.00 GB of 40.43 GB"), "{line}");
+        assert!(line.contains("20.00 GB of 40.54 GB"), "{line}");
         assert!(line.contains("8.0 MB/s"), "{line}");
         assert!(line.contains("left"), "{line}");
-        assert_eq!(progress_line(1000, 0.0), "1000 B of 40.43 GB");
+        assert_eq!(progress_line(1000, 0.0), "1000 B of 40.54 GB");
     }
 
     /// The load bar reads the engine log: every phase line of the recipe's
@@ -3530,8 +3675,8 @@ mod tests {
         let mut t = TestCells::new();
         let h = t.seeded::<Chat>(json!({}));
         let gpus = vec![
-            Gpu { index: 0, name: "A".into(), total_mib: 24576, used_mib: 0, display: false },
-            Gpu { index: 1, name: "B".into(), total_mib: 24576, used_mib: 0, display: false },
+            Gpu { index: 0, name: "A".into(), total_mib: 24576, used_mib: 0, display: false, problem: String::new() },
+            Gpu { index: 1, name: "B".into(), total_mib: 24576, used_mib: 0, display: false, problem: String::new() },
         ];
         h.gpus_found(gpus.clone()).unwrap();
         assert_eq!(h.state().gpu, "0", "equally free: the first card");
@@ -3672,7 +3817,7 @@ mod tests {
         assert!(ui.present("prepare"), "the download card shows");
         let head = ui.text("prepare");
         assert!(head.contains("model.fitq"), "{head}");
-        assert!(head.contains("20.00 GB of 40.43 GB"), "{head}");
+        assert!(head.contains("20.00 GB of 40.54 GB"), "{head}");
         assert!(head.contains("8.0 MB/s"), "{head}");
         assert!(ui.present("dl-cancel"), "it can be cut");
         assert!(ui.disabled("send"), "no chat until the engine is up");
