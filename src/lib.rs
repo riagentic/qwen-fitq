@@ -2147,8 +2147,6 @@ fn Toolbar() -> View {
             }
             div { class: "toolbar-actions",
                 span { class: "engine-state {engine}", "data-t": "engine", "{engine}" }
-                Button { "data-t": "clear", variant: Variant::Ghost, size: Size::Sm,
-                    title: "Clear the chat", disabled: busy.get(), onclick: move |_| _ = act!(clear()), "Clear" }
                 if fetching.get() {
                     Button { "data-t": "dl-cancel", variant: Variant::Ghost, size: Size::Sm,
                         onclick: move |_| _ = act!(cancel_download()), "Cancel" }
@@ -2573,6 +2571,13 @@ fn Conversation() -> View {
     let waiting = memo(move || busy.get() && messages.with(|m| m.last().is_some_and(|x| x.text.is_empty() && x.thinking.is_empty())));
     rsx! {
         section { class: "chat", "data-t": "chat",
+            if count.get() > 0 || error.with(|e| e.is_some()) {
+                header { class: "chat-head",
+                    strong { "Chat" }
+                    Button { "data-t": "clear", variant: Variant::Ghost, size: Size::Sm,
+                        title: "Clear the chat", disabled: busy.get(), onclick: move |_| _ = act!(clear()), "Clear" }
+                }
+            }
             if count.get() == 0 && setup.with(|s| s.is_empty()) {
                 div { class: "empty",
                     h2 { "Qwen FITQ" }
@@ -2604,6 +2609,11 @@ fn Conversation() -> View {
     }
 }
 
+/// Puts `text` on the clipboard.
+fn copy_text(text: &str) {
+    _ = eval(&format!("navigator.clipboard.writeText({})", aio::serde_json::json!(text)));
+}
+
 /// One turn: the question as typed in its bubble; the answer as markdown
 /// on the page itself, what it thought (when reasoning is on) above it.
 #[component]
@@ -2631,7 +2641,7 @@ fn Bubble(m: Message) -> View {
                     }
                     button { class: "aio-plain copy", r#type: "button", "data-t": "copy", title: "Copy the answer",
                         onclick: move |_| {
-                            _ = eval(&format!("navigator.clipboard.writeText({})", aio::serde_json::json!(answer)));
+                            copy_text(&answer);
                             copied.set(true);
                         },
                         if copied.get() { "Copied" } else { "Copy" } }
@@ -2702,9 +2712,28 @@ fn ApiStrip() -> View {
         if engine.with(|e| e == READY) {
             footer { class: "api", "data-t": "api",
                 span { class: "api-label", "OpenAI-compatible" }
-                code { "data-t": "api-url", "{url.get()}" }
-                code { "data-t": "api-model", "model {model_id.get()}" } }
+                CopyCode { t: "api-url", text: url.get() }
+                span { class: "api-label", "Model" }
+                CopyCode { t: "api-model", text: model_id.get() } }
         }
+    }
+}
+
+/// A value another program needs, copied by a press.
+#[component]
+fn CopyCode(t: String, text: String) -> View {
+    // What was copied, not that something was: another model is not.
+    let copied = signal(String::new);
+    let (value, shown) = (text.clone(), text.clone());
+    let done = memo(move || copied.with(|c| *c == shown));
+    rsx! {
+        button { class: "aio-plain code", r#type: "button", "data-t": "{t}", title: if done.get() { "Copied" } else { "Copy" },
+            onclick: move |_| {
+                copy_text(&value);
+                copied.set(value.clone());
+            },
+            "{text}"
+            span { class: "copy-mark", "aria-hidden": "true", if done.get() { "✓" } else { "⧉" } } }
     }
 }
 
@@ -3584,6 +3613,7 @@ mod tests {
         assert!(ui.present("stop"), "the reply can be cut");
         ui.type_text("draft", "again");
         assert!(!ui.present("send"), "busy: one request at a time — the stop holds the send's place");
+        assert!(ui.present("css=.chat [data-t=clear]"), "Clear sits with the talk it empties");
         assert!(ui.disabled("clear"), "busy: the talk stays");
         assert_eq!(ui.text("speed-num"), "300", "the last reply's speed, big");
         assert_eq!(ui.count(".chart .bar"), 2, "one bar per reply");
@@ -3593,6 +3623,9 @@ mod tests {
         assert_eq!(ui.count(".msg .thinking"), 1, "what it thought shows beside the answer");
         assert!(ui.text("api-url").contains("/v1"), "the endpoint any client uses");
         assert!(ui.text("api-model").contains("Qwen4-35B-A3B-FITQ-4.00bpw"));
+        ui.click("api-url");
+        assert!(ui.text("api-url").contains('✓'), "a press copies it, and says so");
+        assert!(!ui.text("api-model").contains('✓'), "only what was pressed");
         assert!(!ui.present("load"), "no load bar once the engine is up");
         assert_eq!(ui.value("max-tokens"), "16384", "the answer budget shows");
     }
@@ -3638,6 +3671,7 @@ mod tests {
             .before(|| *HANDLE.write() = seeded_source(json!({ "preparing": false, "dl": "idle" })))
             .app(App);
         assert!(!ui.present("prepare"), "nothing is downloading yet");
+        assert!(!ui.present("clear"), "no talk: nothing to clear");
         assert!(ui.present("start-engine"), "Start is offered while idle");
         assert!(!ui.present("stop-engine"), "no engine to stop yet");
         assert!(!ui.present("load"), "no load bar while the engine sleeps");
