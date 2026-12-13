@@ -11,3 +11,6 @@
 *.p12
 *.jks
 *.keystore
+
+# The maintainer's own list.
+/todo.md
