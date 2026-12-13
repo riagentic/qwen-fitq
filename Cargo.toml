@@ -3,6 +3,9 @@ name = "qwen-fitq"
 version = "0.1.0"
 edition = "2024"
 publish = false
+description = "Chat with Qwen4 35B-A3B on your own NVIDIA card"
+license = "MIT"
+repository = "https://github.com/riagentic/qwen-fitq"
 
 # aio-rs from git: a clone builds anywhere, Cargo.lock pins the commit.
 # `ax pin` says which; `ax pin <version>` moves it.

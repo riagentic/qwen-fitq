@@ -42,3 +42,9 @@ part with examples: https://github.com/riagentic/aio-rs/blob/v0.7.2/docs/README.
   `ax dev`, no compile. Never keep CSS (or anything an edit should change) in `once(..)`: its
   value is made once, so a hot-patched edit never shows (`ax lint` says so).
 - Its aio-rs: aio-rs v0.7.2 (`ax pin` says which and moves it).
+
+## Release
+
+The engine is a release of its own, `engine-<commit>`: the app fetches it by `ENGINE_REPO`, `ENGINE_BYTES` and
+`ENGINE_SHA` in `src/lib.rs`, so it is up before an app that asks for it. Then the app: a clean tree,
+`ax build --ship --appimage`, a tag `v<version>` equal to the version the build names, its notes from `CHANGELOG.md`.

@@ -3705,6 +3705,13 @@ mod tests {
         assert!(h.pick_gpu("0".into()).is_err(), "the engine runs: the picker is locked");
     }
 
+    /// What people have saved opens in the next release too: a field that
+    /// changes shape or name shows here first.
+    #[test]
+    fn the_saved_shape_holds() {
+        aio::testing::saved_shape("saved-shape.json").cell::<Chat>().check();
+    }
+
     /// Boot cleans what cannot have survived: a state saved mid-reply or
     /// mid-engine does not wake the window into a dead engine. (The boot's
     /// prepare ask is a schedule; nothing here advances the clock, so no

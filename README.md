@@ -1,75 +1,79 @@
 # Qwen FITQ
 
-One window, one model: **Qwen4 35B-A3B** (FITQ 4.00 bpw) served by TensorFold with the DFlash2
-drafter, on an NVIDIA Blackwell GPU. Start the app and chat; nothing else to set up.
-
-What it does on its own:
-
-- downloads the model and the drafter on first start (40 GB, resumable, SHA-256 checked),
-- picks the GPU with room for the whole model, one without a display if it can (you can pick another; a full
-  pick is passed over),
-- runs **GPU-only** when a card has about 22 GB free (the fastest), else **hybrid**: the experts used
-  most on the card, the rest in host memory (about 16 GB of GPU, 32 GB of RAM or more). The window
-  shows the mode and the GPU memory and RAM the engine holds,
-- reads the model into memory at the disk's full speed, then starts the engine with the recipe's
-  fastest lossless settings (about 20 s from a cold NVMe disk) and shows the load as it happens,
-- shows every reply's speed in tok/s, and serves agents and other programs over two APIs: OpenAI's at
-  `http://127.0.0.1:8000/v1` and Ollama's at `http://127.0.0.1:8000`.
+Chat with **Qwen4 35B-A3B** on your own NVIDIA card. Start the app: it finds the model on your computer or
+downloads it, starts it, and you chat. Agents and other programs connect to the same model over an
+OpenAI-compatible and an Ollama-compatible API. Nothing you write leaves your computer.
 
 ## Needs
 
-- An NVIDIA Blackwell GPU and `nvidia-smi`: about 22 GB free for GPU-only, about 16 GB for hybrid.
-- The engine, built once: clone [Qwen4-TensorFold-FITQ](https://github.com/aktor-lab/Qwen4-TensorFold-FITQ),
-  run `./scripts/install.sh`, and the app's search finds it (or put its `tensorfold-native` in
-  `~/.local/share/fitq/engine/`).
-- `ax` ([aio-rs](https://github.com/riagentic/aio-rs)'s install script), then `ax setup` once per machine.
+- Linux x86-64 and an NVIDIA **Blackwell** card (RTX 50 series, RTX PRO Blackwell) with its driver, 580 or newer.
+- About 22 GB of free GPU memory for the fastest mode. With about 16 GB, and 32 GB of RAM or more, it runs
+  hybrid: part of the model stays in RAM, slower.
+- 41 GB of disk for the model and the engine.
 
-## Run
+## Run it
+
+Download the AppImage from [Releases](https://github.com/riagentic/qwen-fitq/releases), then:
 
 ```sh
-ax build qwen-fitq     # the installable app, in dist/
-ax dev qwen-fitq       # or straight from source; a saved edit hot-patches in
-ax test qwen-fitq      # its tests
+chmod +x qwen-fitq-*.AppImage
+./qwen-fitq-*.AppImage
 ```
 
-## First run
+Or from source, with [aio-rs](https://github.com/riagentic/aio-rs)'s `ax` installed:
 
-Start it, and it looks in its own folder for the model and the engine.
+```sh
+git clone https://github.com/riagentic/qwen-fitq && cd qwen-fitq
+ax start
+```
 
-- Both there: the engine starts by itself. Nothing to press.
-- Something missing: the window asks. **Search this computer** walks your home folder, `/opt` and
-  attached drives for a FITQ pack and the engine, by file name and size (network shares are left
-  alone; nothing leaves the machine). One pack found: it is used. Several: you pick.
-- No pack anywhere: **Download** fetches the official one (about 40 GB), shows how far it is, and
-  goes on where it stopped if interrupted. The window checks the disk has room first.
+## First start
 
-The engine itself is built once from its recipe (the window says how); the search then finds it.
+Is everything in place, the model starts by itself. Else the window asks:
 
-More than one pack in the packs' folder (the official one, your own): a **Model**
-picker shows beside the GPU picker. A pick restarts the engine with that pack.
+- **Search this computer** looks for the model and the engine in your home folder, `/opt` and attached
+  drives, by file name and size. One model found: it is used. Several: you pick.
+- **Download** fetches what is missing: the model (40 GB, from Hugging Face) and the engine (108 MB, from this
+  repository's releases). It goes on where it stopped, and checks every large file's SHA-256.
+
+## Connect programs
+
+| For | Address |
+|---|---|
+| OpenAI clients | `http://127.0.0.1:8000/v1` |
+| Ollama clients | `http://127.0.0.1:8000` |
+
+Both are in the window's bottom bar with the model's name; a click copies them. No key is needed, and only this
+computer can connect, unless you set `QWEN_FITQ_HOST`. The model sees 32,768 tokens at a time, one request after
+the other.
 
 ## Settings
 
-In the window: the GPU, the reasoning level (Off, Low, High, XHigh) and the answer's token budget.
-Enter sends, Shift+Enter adds a line.
+In the window: the model (with more than one on this computer), the GPU, how deeply it thinks, and how long an
+answer may get. Left alone, the app takes a card with room for the whole model, one without a display if it can.
 
 By environment variable, all optional:
 
 | Variable | Default | Is |
 |---|---|---|
-| `QWEN_FITQ_ENGINE_BIN` | `~/.local/share/fitq/engine/tensorfold-native` | the `tensorfold-native` binary |
-| `QWEN_FITQ_MODEL_DIR` | `/opt/models/fitq/<pack>` if `/opt/models/fitq` exists, else `~/.local/share/fitq/<pack>` | the model pack's folder. Set it to serve **your own pack** (a folder with a `.fitq` file): it is used as it stands, never downloaded or checked against the official one |
-| `QWEN_FITQ_DRAFTER_DIR` | beside the model pack | the drafter pack's folder |
 | `QWEN_FITQ_PORT` | `8000` | the API's port |
-| `QWEN_FITQ_HOST` | `127.0.0.1` | the address the engine binds |
-| `QWEN_FITQ_MODEL_ID` | the model folder's name | the model name the API answers to |
+| `QWEN_FITQ_HOST` | `127.0.0.1` | the address it listens on |
+| `QWEN_FITQ_MODEL_DIR` | `/opt/models/fitq/<model>` if `/opt/models/fitq` exists, else `~/.local/share/fitq/<model>` | the folder of a Qwen4 35B-A3B model in FITQ format. Yours is used as it is |
+| `QWEN_FITQ_DRAFTER_DIR` | beside the model | the folder of the small model that speeds up the big one |
+| `QWEN_FITQ_MODEL_ID` | the model folder's name | the name the API answers to |
+| `QWEN_FITQ_ENGINE_BIN` | its own, in `~/.local/share/fitq/engine` | another `tensorfold-native` to run |
 
-## Code
+## What it is made of
 
-The app is `src/lib.rs` (its cell, its effects, its window), styled by `assets/style.css`;
-`src/main.rs` only starts it; `aio.toml` its one config. Its version is `[app] version` in `aio.toml`
-plus the commit count. It is built on aio-rs v0.6.6 (`ax pin` says which and moves it); the
-guide: https://github.com/riagentic/aio-rs/blob/v0.7.2/docs/README.md
+- The app: `src/lib.rs`, styled by `assets/style.css`, on aio-rs v0.7.2. `ax dev` runs it with live edits,
+  `ax test` its tests, `ax build --appimage` makes the file to share.
+- The engine: [TensorFold](https://github.com/ashhart/TensorFold), unchanged, as
+  [aktor-lab](https://github.com/aktor-lab/TensorFold) extended it for FITQ models (commit `1b61bf0da`).
+- The model: [aktor-lab/Qwen4-35B-A3B-FITQ-4.00bpw](https://huggingface.co/aktor-lab/Qwen4-35B-A3B-FITQ-4.00bpw).
 
-`assets/qwen4exp-40x256.prof` is the expert ranking hybrid mode reads, from
-[Qwen4-TensorFold-FITQ](https://github.com/aktor-lab/Qwen4-TensorFold-FITQ) (`configs/profiles`, Apache-2.0).
+## License
+
+The app is [MIT](LICENSE). The engine is Apache-2.0, with its notices beside it in the release.
+`assets/qwen4exp-40x256.prof` (which parts of the model hybrid mode keeps on the card) comes from
+[Qwen4-TensorFold-FITQ](https://github.com/aktor-lab/Qwen4-TensorFold-FITQ), [Apache-2.0](assets/qwen4exp-40x256.prof.LICENSE).
+The model has its own license, downloaded with it.
