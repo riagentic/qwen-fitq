@@ -1,5 +1,5 @@
 # aio.toml: the app's one config file, with the settings to look at first.
-# Every setting and its default: https://github.com/riagentic/aio-rs/blob/v0.6.6/docs/reference/aio-toml.md
+# Every setting and its default: https://github.com/riagentic/aio-rs/blob/v0.7.2/docs/reference/aio-toml.md
 [app]
 id = "qwen-fitq"           # its data's home: never change it once it ran
 name = "Qwen FITQ"

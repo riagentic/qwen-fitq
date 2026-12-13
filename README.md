@@ -69,7 +69,7 @@ By environment variable, all optional:
 The app is `src/lib.rs` (its cell, its effects, its window), styled by `assets/style.css`;
 `src/main.rs` only starts it; `aio.toml` its one config. Its version is `[app] version` in `aio.toml`
 plus the commit count. It is built on aio-rs v0.6.6 (`ax pin` says which and moves it); the
-guide: https://github.com/riagentic/aio-rs/blob/v0.6.6/docs/README.md
+guide: https://github.com/riagentic/aio-rs/blob/v0.7.2/docs/README.md
 
 `assets/qwen4exp-40x256.prof` is the expert ranking hybrid mode reads, from
 [Qwen4-TensorFold-FITQ](https://github.com/aktor-lab/Qwen4-TensorFold-FITQ) (`configs/profiles`, Apache-2.0).

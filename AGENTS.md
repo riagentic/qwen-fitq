@@ -9,7 +9,7 @@ from those compiles to the wrong thing or not at all.
 
 One page: how aio-rs works, every verb, adding state, UI and tests, debugging, shipping
 (`ax agent --min` for a small context, `ax agent --list` for its sections). The guide, every
-part with examples: https://github.com/riagentic/aio-rs/blob/v0.6.6/docs/README.md (porting an aio app: https://github.com/riagentic/aio-rs/blob/v0.6.6/docs/migration/README.md).
+part with examples: https://github.com/riagentic/aio-rs/blob/v0.7.2/docs/README.md (porting an aio app: https://github.com/riagentic/aio-rs/blob/v0.7.2/docs/migration/README.md).
 
 ## Rules
 
@@ -41,4 +41,4 @@ part with examples: https://github.com/riagentic/aio-rs/blob/v0.6.6/docs/README.
 - Styles live in `assets/style.css`, read by `aio::use_css!`: a saved edit shows at once under
   `ax dev`, no compile. Never keep CSS (or anything an edit should change) in `once(..)`: its
   value is made once, so a hot-patched edit never shows (`ax lint` says so).
-- Its aio-rs: aio-rs v0.6.6 (`ax pin` says which and moves it).
+- Its aio-rs: aio-rs v0.7.2 (`ax pin` says which and moves it).

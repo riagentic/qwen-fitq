@@ -7,14 +7,14 @@ publish = false
 # aio-rs from git: a clone builds anywhere, Cargo.lock pins the commit.
 # `ax pin` says which; `ax pin <version>` moves it.
 [dependencies]
-aio = { package = "aio-rs", git = "https://github.com/riagentic/aio-rs", tag = "v0.6.6", features = ["kit", "outbound"] }
+aio = { package = "aio-rs", git = "https://github.com/riagentic/aio-rs", tag = "v0.7.2", features = ["kit", "outbound"] }
 # No updater until aio.toml has an `[updates] url`: then ax's builds turn
 # on aio-rs-shell's `updates` themselves.
-aio-shell = { package = "aio-rs-shell", git = "https://github.com/riagentic/aio-rs", tag = "v0.6.6", default-features = false }
+aio-shell = { package = "aio-rs-shell", git = "https://github.com/riagentic/aio-rs", tag = "v0.7.2", default-features = false }
 
 # `aio::testing` for the tests alone: the app's own builds leave it out.
 [dev-dependencies]
-aio = { package = "aio-rs", git = "https://github.com/riagentic/aio-rs", tag = "v0.6.6", features = ["testing"] }
+aio = { package = "aio-rs", git = "https://github.com/riagentic/aio-rs", tag = "v0.7.2", features = ["testing"] }
 
 [profile.release]
 lto = true

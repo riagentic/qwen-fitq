@@ -2605,11 +2605,6 @@ fn Conversation() -> View {
     }
 }
 
-/// Puts `text` on the clipboard.
-fn copy_text(text: &str) {
-    _ = eval(&format!("navigator.clipboard.writeText({})", aio::serde_json::json!(text)));
-}
-
 /// One turn: the question as typed in its bubble; the answer as markdown
 /// on the page itself, what it thought (when reasoning is on) above it.
 #[component]
@@ -2637,8 +2632,8 @@ fn Bubble(m: Message) -> View {
                     }
                     button { class: "aio-plain copy", r#type: "button", "data-t": "copy", title: "Copy the answer",
                         onclick: move |_| {
-                            copy_text(&answer);
-                            copied.set(true);
+                            let answer = answer.clone();
+                            async move { copied.set(aio_shell::page::copy(&answer).await) }
                         },
                         if copied.get() { "Copied" } else { "Copy" } }
                 }
@@ -2728,8 +2723,12 @@ fn CopyCode(t: String, text: String) -> View {
     rsx! {
         button { class: "aio-plain code", r#type: "button", "data-t": "{t}", title: if done.get() { "Copied" } else { "Copy" },
             onclick: move |_| {
-                copy_text(&value);
-                copied.set(value.clone());
+                let value = value.clone();
+                async move {
+                    if aio_shell::page::copy(&value).await {
+                        copied.set(value);
+                    }
+                }
             },
             "{text}"
             span { class: "copy-mark", "aria-hidden": "true", if done.get() { "✓" } else { "⧉" } } }
