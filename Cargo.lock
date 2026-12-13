@@ -536,16 +536,7 @@ name = "qwen-fitq"
 version = "0.1.0"
 dependencies = [
  "aio-rs",
- "wasm-bindgen",
-]
-
-[[package]]
-name = "qwen-fitq-app"
-version = "0.1.0"
-dependencies = [
- "aio-rs",
  "aio-rs-shell",
- "qwen-fitq",
 ]
 
 [[package]]

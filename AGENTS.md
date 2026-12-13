@@ -35,11 +35,9 @@ part with examples: https://github.com/riagentic/aio-rs/blob/v0.6.6/docs/README.
 
 ## This app
 
-- `src/lib.rs` is the app: its cell and its window. `app/` is its launcher; `aio.toml` its one config.
+- `src/lib.rs` is the app: its cell and its window. `src/main.rs` only starts it; `aio.toml` its one config.
 - `ax build qwen-fitq` makes its installable app; ax builds into one build folder per machine
   (plain `cargo` too, by `.cargo/local.toml`, which ax writes). A missing tool: `ax setup --check` names it.
-- The same window elsewhere: `ax dev qwen-fitq --web` / `ax build qwen-fitq --web` (a browser: `src/lib.rs`'s
-  `web`), `ax build qwen-fitq --android` (`app/src/lib.rs`).
 - Styles live in `assets/style.css`, read by `aio::use_css!`: a saved edit shows at once under
   `ax dev`, no compile. Never keep CSS (or anything an edit should change) in `once(..)`: its
   value is made once, so a hot-patched edit never shows (`ax lint` says so).

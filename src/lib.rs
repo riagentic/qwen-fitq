@@ -4,7 +4,7 @@
 //! Out of the box: at boot the app checks the model files, downloads what
 //! is missing (resumable, SHA-256 verified), then brings the engine up.
 //! The window shows the speed of every reply as a big number and a chart,
-//! the chat itself, and the OpenAI-compatible endpoint any client can use.
+//! the chat itself, and the addresses OpenAI and Ollama clients connect to.
 //!
 //! The cell is the state: the messages, the draft, the engine's life, the
 //! download's progress, the GPUs and the last replies' speed. Everything
@@ -339,11 +339,7 @@ impl EngineCfg {
         let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
         let some = |v: &str| (!v.is_empty()).then(|| v.to_string());
         let bin = env("QWEN_FITQ_ENGINE_BIN").or(some(bin)).unwrap_or_else(|| {
-            aio::paths::user_home()
-                .join("Qwen4-TensorFold-FITQ/engine/TensorFold/out/native/bin")
-                .join(ENGINE_NAME)
-                .display()
-                .to_string()
+            aio::paths::xdg_data_home().join("fitq/engine").join(ENGINE_NAME).display().to_string()
         });
         let home = packs_home();
         let env_model = env("QWEN_FITQ_MODEL_DIR");
@@ -1150,7 +1146,7 @@ fn run_plan(
     // The user's own pack is taken as it stands: it must be there, and
     // only the drafter is the plan's to fetch.
     if own_pack && pack_file(std::path::Path::new(model_dir)).is_none() {
-        return Err(format!("no .fitq pack in {model_dir} (QWEN_FITQ_MODEL_DIR): convert one with model2fitq, or unset it for the official pack"));
+        return Err(format!("no .fitq pack in {model_dir} (QWEN_FITQ_MODEL_DIR): name a folder with one, or unset it for the official pack"));
     }
     for a in plan().iter().filter(|a| !(own_pack && a.pack)) {
         if PREP_GEN.load(Ordering::Relaxed) != epoch {
@@ -2479,7 +2475,7 @@ fn Setup() -> View {
             section { class: "card setup", "data-t": "setup-missing",
                 if !has_model.get() && !can_download.get() {
                     h2 { "No model in that folder" }
-                    p { "QWEN_FITQ_MODEL_DIR names {target.get()}, and no FITQ pack is there. Convert one with model2fitq, or unset it for the official pack." }
+                    p { "QWEN_FITQ_MODEL_DIR names {target.get()}, and no FITQ pack is there. Name a folder with one, or unset it for the official pack." }
                 }
                 if can_download.get() {
                     h2 { "No model found on this computer" }
@@ -2701,18 +2697,21 @@ fn Composer() -> View {
     }
 }
 
-/// The status bar: the endpoint any OpenAI client uses, once it answers.
+/// The status bar: where other programs reach the model, once it answers.
+/// The engine speaks both the OpenAI API and the Ollama one.
 #[component]
 fn ApiStrip() -> View {
     let engine = part(|c| &c.engine);
     let (dir, own) = (part(|c| &c.model_dir), part(|c| &c.model_own));
-    let url = memo(|| format!("{}/v1", EngineCfg::of("", false, "").base()));
+    let base = memo(|| EngineCfg::of("", false, "").base());
     let model_id = memo(move || EngineCfg::of(&dir.get(), own.get(), "").model_id);
     rsx! {
         if engine.with(|e| e == READY) {
             footer { class: "api", "data-t": "api",
-                span { class: "api-label", "OpenAI-compatible" }
-                CopyCode { t: "api-url", text: url.get() }
+                span { class: "api-label", "OpenAI API" }
+                CopyCode { t: "api-url", text: format!("{}/v1", base.get()) }
+                span { class: "api-label", "Ollama API" }
+                CopyCode { t: "api-ollama", text: base.get() }
                 span { class: "api-label", "Model" }
                 CopyCode { t: "api-model", text: model_id.get() } }
         }
@@ -2735,15 +2734,6 @@ fn CopyCode(t: String, text: String) -> View {
             "{text}"
             span { class: "copy-mark", "aria-hidden": "true", if done.get() { "✓" } else { "⧉" } } }
     }
-}
-
-/// The app in a browser (`ax dev --web`, `ax build --web`).
-#[cfg(target_arch = "wasm32")]
-#[wasm_bindgen::prelude::wasm_bindgen(start)]
-pub fn web() {
-    let id = option_env!("AIORT_APP_ID").unwrap_or(env!("CARGO_PKG_NAME"));
-    _ = SOURCE.set(aio::Source::Local(aio::Handle::saved(id)));
-    aio::web::launch(App);
 }
 
 #[cfg(test)]
@@ -3623,6 +3613,7 @@ mod tests {
         assert_eq!(ui.count(".msg .thinking"), 1, "what it thought shows beside the answer");
         assert!(ui.text("api-url").contains("/v1"), "the endpoint any client uses");
         assert!(ui.text("api-model").contains("Qwen4-35B-A3B-FITQ-4.00bpw"));
+        assert!(!ui.text("api-ollama").contains("/v1"), "an Ollama client takes the bare address");
         ui.click("api-url");
         assert!(ui.text("api-url").contains('✓'), "a press copies it, and says so");
         assert!(!ui.text("api-model").contains('✓'), "only what was pressed");

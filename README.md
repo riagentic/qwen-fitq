@@ -13,13 +13,15 @@ What it does on its own:
   shows the mode and the GPU memory and RAM the engine holds,
 - reads the model into memory at the disk's full speed, then starts the engine with the recipe's
   fastest lossless settings (about 20 s from a cold NVMe disk) and shows the load as it happens,
-- shows every reply's speed in tok/s, and serves an OpenAI-compatible API at `http://127.0.0.1:8000/v1`.
+- shows every reply's speed in tok/s, and serves agents and other programs over two APIs: OpenAI's at
+  `http://127.0.0.1:8000/v1` and Ollama's at `http://127.0.0.1:8000`.
 
 ## Needs
 
 - An NVIDIA Blackwell GPU and `nvidia-smi`: about 22 GB free for GPU-only, about 16 GB for hybrid.
 - The engine, built once: clone [Qwen4-TensorFold-FITQ](https://github.com/aktor-lab/Qwen4-TensorFold-FITQ),
-  run `./scripts/install.sh`, then point `QWEN_FITQ_ENGINE_BIN` at its `tensorfold-native`.
+  run `./scripts/install.sh`, and the app's search finds it (or put its `tensorfold-native` in
+  `~/.local/share/fitq/engine/`).
 - `ax` ([aio-rs](https://github.com/riagentic/aio-rs)'s install script), then `ax setup` once per machine.
 
 ## Run
@@ -43,7 +45,7 @@ Start it, and it looks in its own folder for the model and the engine.
 
 The engine itself is built once from its recipe (the window says how); the search then finds it.
 
-More than one pack in the packs' folder (the official one, your own from `model2fitq`): a **Model**
+More than one pack in the packs' folder (the official one, your own): a **Model**
 picker shows beside the GPU picker. A pick restarts the engine with that pack.
 
 ## Settings
@@ -55,8 +57,8 @@ By environment variable, all optional:
 
 | Variable | Default | Is |
 |---|---|---|
-| `QWEN_FITQ_ENGINE_BIN` | the recipe checkout under `~/` | the `tensorfold-native` binary |
-| `QWEN_FITQ_MODEL_DIR` | `/opt/models/fitq/<pack>` if `/opt/models/fitq` exists, else `~/.local/share/fitq/<pack>` | the model pack's folder. Set it to serve **your own pack** (one `model2fitq` made): it is used as it stands, never downloaded or checked against the official one |
+| `QWEN_FITQ_ENGINE_BIN` | `~/.local/share/fitq/engine/tensorfold-native` | the `tensorfold-native` binary |
+| `QWEN_FITQ_MODEL_DIR` | `/opt/models/fitq/<pack>` if `/opt/models/fitq` exists, else `~/.local/share/fitq/<pack>` | the model pack's folder. Set it to serve **your own pack** (a folder with a `.fitq` file): it is used as it stands, never downloaded or checked against the official one |
 | `QWEN_FITQ_DRAFTER_DIR` | beside the model pack | the drafter pack's folder |
 | `QWEN_FITQ_PORT` | `8000` | the API's port |
 | `QWEN_FITQ_HOST` | `127.0.0.1` | the address the engine binds |
@@ -65,7 +67,7 @@ By environment variable, all optional:
 ## Code
 
 The app is `src/lib.rs` (its cell, its effects, its window), styled by `assets/style.css`;
-`app/` is its launcher; `aio.toml` its one config. Its version is `[app] version` in `aio.toml`
+`src/main.rs` only starts it; `aio.toml` its one config. Its version is `[app] version` in `aio.toml`
 plus the commit count. It is built on aio-rs v0.6.6 (`ax pin` says which and moves it); the
 guide: https://github.com/riagentic/aio-rs/blob/v0.6.6/docs/README.md
 
