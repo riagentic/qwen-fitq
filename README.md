@@ -4,12 +4,14 @@ Chat with **Qwen4 35B-A3B** on your own NVIDIA card. Start the app: it finds the
 downloads it, starts it, and you chat. Agents and other programs connect to the same model over an
 OpenAI-compatible and an Ollama-compatible API. Nothing you write leaves your computer.
 
+![The window: speed and memory on the left, the chat on the right](assets/screenshot.png)
+
 ## Needs
 
 - Linux x86-64 and an NVIDIA **Blackwell** card (RTX 50 series, RTX PRO Blackwell) with its driver, 580 or newer.
 - About 22 GB of free GPU memory for the fastest mode. With about 16 GB, and 32 GB of RAM or more, it runs
   hybrid: part of the model stays in RAM, slower.
-- 41 GB of disk for the model and the engine.
+- 43 GB of free disk for the model and the engine.
 
 ## Run it
 
@@ -31,10 +33,10 @@ ax start
 
 Is everything in place, the model starts by itself. Else the window asks:
 
-- **Search this computer** looks for the model and the engine in your home folder, `/opt` and attached
-  drives, by file name and size. One model found: it is used. Several: you pick.
+- **Search this computer** looks for the model in your home folder, `/opt` and attached drives, by file name
+  and size. One found: it is used. Several: you pick.
 - **Download** fetches what is missing: the model (40 GB, from Hugging Face) and the engine (108 MB, from this
-  repository's releases). It goes on where it stopped, and checks every large file's SHA-256.
+  repository's releases). It goes on where it stopped, and a file is used only once its SHA-256 is right.
 
 ## Connect programs
 
@@ -60,7 +62,6 @@ By environment variable, all optional:
 | `QWEN_FITQ_HOST` | `127.0.0.1` | the address it listens on |
 | `QWEN_FITQ_MODEL_DIR` | `/opt/models/fitq/<model>` if `/opt/models/fitq` exists, else `~/.local/share/fitq/<model>` | the folder of a Qwen4 35B-A3B model in FITQ format. Yours is used as it is |
 | `QWEN_FITQ_DRAFTER_DIR` | beside the model | the folder of the small model that speeds up the big one |
-| `QWEN_FITQ_MODEL_ID` | the model folder's name | the name the API answers to |
 | `QWEN_FITQ_ENGINE_BIN` | its own, in `~/.local/share/fitq/engine` | another `tensorfold-native` to run |
 
 ## What it is made of

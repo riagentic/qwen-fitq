@@ -4,7 +4,7 @@
 id = "qwen-fitq"           # its data's home: never change it once it ran
 name = "Qwen FITQ"
 mode = "standalone"         # standalone | client-server | client | server | cli
-version = "0.1"         # major.minor: ax numbers builds from git (0.1.<commit count>)
+version = "0.2.0"         # the release; its tag is v<version>
 lang = "en"             # the page's language, <html lang>
 dir = "ltr"             # ltr | rtl | auto: the page's direction, never guessed from lang
 # maintainer = "Name <email>" # the Debian package's: ax build --deb asks for it
