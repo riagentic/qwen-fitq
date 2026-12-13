@@ -247,9 +247,13 @@ div.seg button[aria-checked="true"] {
 
 /* ---- two panes: the engine on the left, the conversation on the right ---- */
 
+/* Two equal halves, whatever is in them: minmax(0, ..) lets no content,
+   not even a long line of code, push its pane wider. */
 div.body {
-  display: flex;
+  display: grid;
   flex: 1;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: minmax(0, 1fr);
   min-height: 0;
 }
 
@@ -257,8 +261,6 @@ aside.side {
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
-  flex: 1 1 0;
-  min-width: 0;
   padding: 0 0.85rem 0.85rem;
   overflow-y: auto;
   border-right: 1px solid var(--line);
@@ -282,9 +284,11 @@ aside.side div.chart { height: 2.5rem; }
 
 /* A narrow window stacks them: the engine above, the talk below. */
 @media (max-width: 46rem) {
-  div.body { flex-direction: column; }
+  div.body {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
   aside.side {
-    flex: none;
     max-height: 40vh;
     border-right: 0;
     border-bottom: 1px solid var(--line);
@@ -348,7 +352,6 @@ div.found-name {
 
 div.column {
   display: flex;
-  flex: 1 1 0;
   flex-direction: column;
   box-sizing: border-box;
   width: 100%;
@@ -468,6 +471,25 @@ div.speed-meta {
   font-variant-numeric: tabular-nums;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* The icon that shows the engine's log, pressed while it shows. */
+button.log-toggle {
+  margin-left: auto;
+  padding: 0 0.45rem;
+  border-radius: 5px;
+  color: var(--ink-2);
+  font-size: 0.9375rem;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+button.log-toggle:hover { background: var(--fill-2); }
+button.log-toggle[aria-pressed="true"] { background: var(--fill-2); color: var(--ink); }
+
+div.log-head {
+  display: flex;
+  margin-top: 0.5rem;
 }
 
 pre.engine-log {
@@ -791,9 +813,7 @@ p.hint {
 footer.api {
   display: flex;
   align-items: center;
-  justify-content: center;
-  flex-wrap: wrap;
-  gap: 0.5rem;
+  gap: 1rem;
   padding: 0.35rem 1rem;
   border: 0;
   border-top: 1px solid var(--line);
@@ -802,7 +822,19 @@ footer.api {
   font-size: 0.6875rem;
 }
 
+div.api-ways {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.5rem;
+}
+
 span.api-label { font-weight: 600; }
+
+span.credit {
+  margin-left: auto;
+  white-space: nowrap;
+}
 
 footer.api button.code {
   display: inline-flex;

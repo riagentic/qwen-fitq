@@ -191,6 +191,8 @@ pub struct Chat {
     pub busy: bool,
     #[default("stopped")] // STOPPED; the test pins the two together
     pub engine: String,
+    /// The engine's log shows while it starts: the person's choice, kept.
+    pub show_log: bool,
     /// The engine's last log lines, while it starts.
     pub engine_log: Vec<String>,
     /// Wall-clock ms when the last reply was sent, and its cost.
@@ -1339,6 +1341,11 @@ impl Chat {
             }
     }
 
+    /// Shows the engine's log, or hides it.
+    pub fn toggle_log(&mut self) {
+        self.show_log = !self.show_log;
+    }
+
     /// Forgets the conversation.
     pub fn clear(&mut self) -> aio::Result {
         aio::ensure!(!self.busy, "wait for the reply, or stop it");
@@ -2203,15 +2210,34 @@ fn Usage() -> View {
     }
 }
 
+/// The icon that shows the engine's log, or hides it.
+#[component]
+fn LogToggle() -> View {
+    let shown = part(|c| &c.show_log);
+    rsx! {
+        button { class: "aio-plain log-toggle", r#type: "button", "data-t": "log-toggle", "aria-label": "Engine log",
+            "aria-pressed": if shown.get() { "true" } else { "false" },
+            title: if shown.get() { "Hide the engine's log" } else { "Show the engine's log" },
+            onclick: move |_| _ = act!(toggle_log()), "≡" }
+    }
+}
+
 /// The engine's own last lines, while it starts and after it failed: what
-/// it is doing, or why it stopped. A running engine needs no log.
+/// it is doing, or why it stopped, when the person wants to see them. A
+/// running engine needs no log. The load card has the icon; with no load
+/// (the engine failed) it stands here.
 #[component]
 fn EngineLog() -> View {
     let engine = part(|c| &c.engine);
     let log = part(|c| &c.engine_log);
+    let shown = part(|c| &c.show_log);
     let text = memo(move || if engine.with(|e| e == READY) { String::new() } else { log.with(|l| l.join("\n")) });
+    let loading = memo(move || engine.with(|e| e == STARTING));
     rsx! {
-        if !text.get().is_empty() {
+        if !text.get().is_empty() && !loading.get() {
+            div { class: "log-head", LogToggle {} }
+        }
+        if !text.get().is_empty() && shown.get() {
             pre { class: "engine-log", "data-t": "engine-log", "{text}" }
         }
     }
@@ -2249,6 +2275,7 @@ fn LoadBar() -> View {
                 div { class: "card-head",
                     strong { "data-t": "load-phase", "{phase.get()}" }
                     span { class: "card-line", "data-t": "load-elapsed", "{elapsed.get()}" }
+                    LogToggle {}
                 }
                 Progress { value: Some(pct.get() as f64), max: 100.0, show_value: true } }
         }
@@ -2701,14 +2728,17 @@ fn ApiStrip() -> View {
     let base = memo(|| EngineCfg::of("", false, "").base());
     let model_id = memo(move || EngineCfg::of(&dir.get(), own.get(), "").model_id);
     rsx! {
-        if engine.with(|e| e == READY) {
-            footer { class: "api", "data-t": "api",
-                span { class: "api-label", "OpenAI API" }
-                CopyCode { t: "api-url", text: format!("{}/v1", base.get()) }
-                span { class: "api-label", "Ollama API" }
-                CopyCode { t: "api-ollama", text: base.get() }
-                span { class: "api-label", "Model" }
-                CopyCode { t: "api-model", text: model_id.get() } }
+        footer { class: "api",
+            if engine.with(|e| e == READY) {
+                div { class: "api-ways", "data-t": "api",
+                    span { class: "api-label", "OpenAI API" }
+                    CopyCode { t: "api-url", text: format!("{}/v1", base.get()) }
+                    span { class: "api-label", "Ollama API" }
+                    CopyCode { t: "api-ollama", text: base.get() }
+                    span { class: "api-label", "Model" }
+                    CopyCode { t: "api-model", text: model_id.get() } }
+            }
+            span { class: "credit", "by riagentic" }
         }
     }
 }
@@ -3690,5 +3720,12 @@ mod tests {
         assert!(!ui.present("start-engine"), "Start stays away while it starts");
         assert!(ui.present("load"), "the load bar shows while the engine starts");
         assert_eq!(ui.text("load-phase"), "Starting the engine");
+
+        // The log is there for who asks for it.
+        let loading = |show: bool| json!({ "engine": "starting", "engine_log": ["info: loading"], "show_log": show });
+        ui.run(|| *HANDLE.write() = seeded_source(loading(false)));
+        assert!(ui.present("log-toggle") && !ui.present("engine-log"), "hidden until asked for");
+        ui.run(|| *HANDLE.write() = seeded_source(loading(true)));
+        assert_eq!(ui.text("engine-log"), "info: loading");
     }
 }
