@@ -211,6 +211,8 @@ pub struct Chat {
     pub busy: bool,
     #[default("stopped")] // STOPPED; the test pins the two together
     pub engine: String,
+    /// Dark or light, as the person chose; the system's until they do.
+    pub dark: Option<bool>,
     /// The engine's log shows while it starts: the person's choice, kept.
     pub show_log: bool,
     /// The engine's last log lines, while it starts.
@@ -1432,6 +1434,11 @@ impl Chat {
             }
     }
 
+    /// Dark or light from now on, whatever the system's.
+    pub fn set_dark(&mut self, dark: bool) {
+        self.dark = Some(dark);
+    }
+
     /// Shows the engine's log, or hides it.
     pub fn toggle_log(&mut self) {
         self.show_log = !self.show_log;
@@ -2180,8 +2187,9 @@ aio::client!(Chat, chat);
 pub fn App() -> View {
     use_live();
     let theme = aio::theme!();
+    let dark = part(|c| &c.dark);
     rsx! {
-        style { {aio::use_css!(aio::ui::scheme(), &theme; "assets/style.css")} }
+        style { {aio::use_css!(dark.get().map_or_else(aio::ui::scheme, Into::into), &theme; "assets/style.css")} }
         main { class: "app",
             Toolbar {}
             div { class: "settings",
@@ -2256,8 +2264,21 @@ fn Toolbar() -> View {
                     Button { "data-t": "start-engine", variant: Variant::Primary, size: Size::Sm,
                         disabled: busy.get(), onclick: move |_| _ = act!(boot_check()), "Start" }
                 }
+                ThemeToggle {}
             }
         }
+    }
+}
+
+/// The icon that turns the window dark or light: the side it goes to.
+#[component]
+fn ThemeToggle() -> View {
+    let (chosen, system) = (part(|c| &c.dark), aio::ui::use_dark());
+    let dark = memo(move || chosen.get().unwrap_or_else(|| system.get()));
+    let to = memo(move || if dark.get() { "Light theme" } else { "Dark theme" });
+    rsx! {
+        button { class: "aio-plain icon", r#type: "button", "data-t": "theme", "aria-label": "{to}", title: "{to}",
+            onclick: move |_| _ = act!(set_dark(!dark.get())), if dark.get() { "☀\u{fe0e}" } else { "☾\u{fe0e}" } }
     }
 }
 
@@ -2305,7 +2326,7 @@ fn Usage() -> View {
 fn LogToggle() -> View {
     let shown = part(|c| &c.show_log);
     rsx! {
-        button { class: "aio-plain log-toggle", r#type: "button", "data-t": "log-toggle", "aria-label": "Engine log",
+        button { class: "aio-plain icon log-toggle", r#type: "button", "data-t": "log-toggle", "aria-label": "Engine log",
             "aria-pressed": if shown.get() { "true" } else { "false" },
             title: if shown.get() { "Hide the engine's log" } else { "Show the engine's log" },
             onclick: move |_| _ = act!(toggle_log()), "≡" }
@@ -3189,6 +3210,24 @@ mod tests {
         assert!(health_ok("{\"ok\": true, \"backend\": \"tensorfold\"}"));
         assert!(!health_ok("{\"status\":\"loading\"}"));
         assert!(!health_ok("not json"));
+    }
+
+    /// The window follows the system until the person picks a side.
+    #[test]
+    fn the_theme_follows_the_system_until_chosen() {
+        let mount = |os: Mount, state| os.before(move || *HANDLE.write() = seeded_source(state)).app(App);
+        let ui = mount(Mount::default(), json!({}));
+        let (light, to) = (ui.style("theme", "color"), ui.attr("theme", "aria-label"));
+        assert_eq!(to.as_deref(), Some("Dark theme"));
+        let ui = mount(Mount::default(), json!({ "dark": true }));
+        assert_ne!(ui.style("theme", "color"), light, "dark on a light system");
+        assert_eq!(ui.attr("theme", "aria-label").as_deref(), Some("Light theme"));
+        let ui = mount(Mount::default().dark(), json!({ "dark": false }));
+        assert_eq!(ui.style("theme", "color"), light, "light on a dark system");
+
+        let h = TestCells::new().seeded::<Chat>(json!({}));
+        h.set_dark(true).unwrap();
+        assert_eq!(h.state().dark, Some(true));
     }
 
     /// The plan is the recipe's, pinned: the files, their sizes, the two

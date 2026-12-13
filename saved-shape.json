@@ -2,6 +2,7 @@
   "chat": {
     "fields": {
       "busy": "bool",
+      "dark": "null",
       "disk_free": "number",
       "dl": "string",
       "dl_allowed": "bool",
@@ -51,6 +52,7 @@
       "finished",
       "chat_failed",
       "stop",
+      "set_dark",
       "toggle_log",
       "clear",
       "wake",

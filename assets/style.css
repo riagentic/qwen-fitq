@@ -1,6 +1,7 @@
 /* The app's styles: while ax dev runs, a saved edit shows at once, no compile.
    A Mac app's look: system type at 13 px, hairlines, quiet fills, one accent.
-   Every colour is a light-dark() pair, so the window follows the system. */
+   Every colour is a light-dark() pair, so the window follows the system,
+   or the side the person chose. */
 
 main.app {
   --ink: light-dark(#1d1d1f, #f5f5f7);
@@ -473,9 +474,8 @@ div.speed-meta {
   white-space: nowrap;
 }
 
-/* The icon that shows the engine's log, pressed while it shows. */
-button.log-toggle {
-  margin-left: auto;
+/* An icon alone: the theme's, and the log's, pressed while it shows. */
+button.icon {
   padding: 0 0.45rem;
   border-radius: 5px;
   color: var(--ink-2);
@@ -484,7 +484,8 @@ button.log-toggle {
   cursor: pointer;
 }
 
-button.log-toggle:hover { background: var(--fill-2); }
+button.icon:hover { background: var(--fill-2); }
+button.log-toggle { margin-left: auto; }
 button.log-toggle[aria-pressed="true"] { background: var(--fill-2); color: var(--ink); }
 
 div.log-head {
